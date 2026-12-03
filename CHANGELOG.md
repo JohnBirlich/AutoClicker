@@ -7,7 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing yet — the next release will be listed here.
+### Added
+
+- Middle mouse button option in the mouse button card.
+- Live stat tiles under the power control: total clicks with thousands
+  separators (`clicker::format_count`) and the measured CPS.
+- Regenerated app icons: multi-size `assets/autoclicker.ico` (16–256 px) and
+  `assets/autoclicker-logo.png` redrawn around the new indigo cursor mark.
+
+### Changed
+
+- Redesigned the whole UI from scratch: a dark indigo theme with a painted
+  header (app mark, version, colored status pill), three section cards
+  (speed / mouse button / macro), segmented owner-drawn buttons, and a large
+  circular power control. Every label is painted by the app instead of
+  STATIC child controls; the window is a fixed 960×600 client area that
+  rescales per-monitor DPI.
 
 ## [0.4.0] - 2026-12-03
 

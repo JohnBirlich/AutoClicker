@@ -80,9 +80,38 @@ fn interval_for_decimal(cps: &str) -> Duration {
     Duration::from_nanos(NANOS_PER_SECOND / cps)
 }
 
+/// Groups decimal digits in threes for the statistics display, for example
+/// `format_count(1_234_567)` returns `"1 234 567"`.
+pub fn format_count(value: u64) -> String {
+    let digits = value.to_string();
+    // All digits are ASCII, so byte slicing stays on char boundaries.
+    // Groups of three from the right: the first group may be shorter.
+    let lead = digits.len() % 3;
+    let mut groups: Vec<&str> = Vec::with_capacity(digits.len() / 3 + 1);
+    if lead > 0 {
+        groups.push(&digits[..lead]);
+    }
+    for chunk in digits[lead..].as_bytes().chunks(3) {
+        // Safe conversion: the chunks come from an ASCII decimal string.
+        groups.push(std::str::from_utf8(chunk).expect("ASCII decimal chunk"));
+    }
+    groups.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_counts_with_thousands_separators() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(7), "7");
+        assert_eq!(format_count(100), "100");
+        assert_eq!(format_count(1_000), "1 000");
+        assert_eq!(format_count(12_345), "12 345");
+        assert_eq!(format_count(1_234_567), "1 234 567");
+        assert_eq!(format_count(u64::MAX), "18 446 744 073 709 551 615");
+    }
 
     #[test]
     fn parses_positive_rates_and_normalizes_leading_zeroes() {
