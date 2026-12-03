@@ -69,8 +69,7 @@ pub fn parse_cps(input: &str) -> Result<FixedRate, RateParseError> {
 
 fn interval_for_decimal(cps: &str) -> Duration {
     if cps.len() > NANOS_PER_SECOND_DECIMAL.len()
-        || (cps.len() == NANOS_PER_SECOND_DECIMAL.len()
-            && cps > NANOS_PER_SECOND_DECIMAL)
+        || (cps.len() == NANOS_PER_SECOND_DECIMAL.len() && cps > NANOS_PER_SECOND_DECIMAL)
     {
         return Duration::ZERO;
     }

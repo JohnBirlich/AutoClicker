@@ -1,10 +1,10 @@
 #![allow(non_camel_case_types)]
 
 use crate::clicker::{parse_cps, SpeedMode};
-use crate::input::{BASE_DPI, Input, MouseButton};
 use crate::input::{
     button_flags, click_events, maximum_click_batch, mouse_input, scale_value, wait_until,
 };
+use crate::input::{Input, MouseButton, BASE_DPI};
 use std::ffi::{c_void, OsString};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
@@ -177,12 +177,7 @@ extern "system" {
 
 #[link(name = "dwmapi")]
 extern "system" {
-    fn DwmSetWindowAttribute(
-        window: HWND,
-        attribute: u32,
-        value: *const c_void,
-        size: u32,
-    ) -> i32;
+    fn DwmSetWindowAttribute(window: HWND, attribute: u32, value: *const c_void, size: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -624,74 +619,228 @@ extern "system" {
 impl AppState {
     fn new(window: HWND, instance: HINSTANCE, dpi: u32) -> Self {
         let heading = create_control(
-            window, instance, dpi, "STATIC", "Управление", WS_CHILD | WS_VISIBLE, 0,
-            ID_HEADING, 104, 34, 360, 44,
+            window,
+            instance,
+            dpi,
+            "STATIC",
+            "Управление",
+            WS_CHILD | WS_VISIBLE,
+            0,
+            ID_HEADING,
+            104,
+            34,
+            360,
+            44,
         );
         let subtitle = create_control(
-            window, instance, dpi, "STATIC", "Автокликер · быстрый ввод",
-            WS_CHILD | WS_VISIBLE, 0, ID_SUBTITLE, 104, 79, 360, 24,
+            window,
+            instance,
+            dpi,
+            "STATIC",
+            "Автокликер · быстрый ввод",
+            WS_CHILD | WS_VISIBLE,
+            0,
+            ID_SUBTITLE,
+            104,
+            79,
+            360,
+            24,
         );
         let speed_label = create_control(
-            window, instance, dpi, "STATIC", "Скорость кликов", WS_CHILD | WS_VISIBLE, 0,
-            ID_SPEED_LABEL, 112, 136, 300, 24,
+            window,
+            instance,
+            dpi,
+            "STATIC",
+            "Скорость кликов",
+            WS_CHILD | WS_VISIBLE,
+            0,
+            ID_SPEED_LABEL,
+            112,
+            136,
+            300,
+            24,
         );
         let maximum_radio = create_control(
-            window, instance, dpi, "BUTTON", "Максимум",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW, 0,
-            ID_MAXIMUM, 112, 170, 166, 42,
+            window,
+            instance,
+            dpi,
+            "BUTTON",
+            "Максимум",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW,
+            0,
+            ID_MAXIMUM,
+            112,
+            170,
+            166,
+            42,
         );
         let custom_radio = create_control(
-            window, instance, dpi, "BUTTON", "Своя частота",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0,
-            ID_CUSTOM, 292, 170, 170, 42,
+            window,
+            instance,
+            dpi,
+            "BUTTON",
+            "Своя частота",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            0,
+            ID_CUSTOM,
+            292,
+            170,
+            170,
+            42,
         );
         let cps_label = create_control(
-            window, instance, dpi, "STATIC", "Кликов в секунду", WS_CHILD | WS_VISIBLE, 0,
-            ID_CPS_LABEL, 112, 231, 160, 20,
+            window,
+            instance,
+            dpi,
+            "STATIC",
+            "Кликов в секунду",
+            WS_CHILD | WS_VISIBLE,
+            0,
+            ID_CPS_LABEL,
+            112,
+            231,
+            160,
+            20,
         );
         let cps_range = create_control(
-            window, instance, dpi, "STATIC", "CPS · без лимита",
-            WS_CHILD | WS_VISIBLE | SS_RIGHT, 0, ID_CPS_RANGE, 286, 231, 176, 20,
+            window,
+            instance,
+            dpi,
+            "STATIC",
+            "CPS · без лимита",
+            WS_CHILD | WS_VISIBLE | SS_RIGHT,
+            0,
+            ID_CPS_RANGE,
+            286,
+            231,
+            176,
+            20,
         );
         let cps_edit = create_control(
-            window, instance, dpi, "EDIT", "1000",
+            window,
+            instance,
+            dpi,
+            "EDIT",
+            "1000",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
-            0, ID_CPS_EDIT, 126, 264, 322, 38,
+            0,
+            ID_CPS_EDIT,
+            126,
+            264,
+            322,
+            38,
         );
         let mouse_label = create_control(
-            window, instance, dpi, "STATIC", "Кнопка мыши", WS_CHILD | WS_VISIBLE, 0,
-            ID_MOUSE_LABEL, 112, 350, 300, 24,
+            window,
+            instance,
+            dpi,
+            "STATIC",
+            "Кнопка мыши",
+            WS_CHILD | WS_VISIBLE,
+            0,
+            ID_MOUSE_LABEL,
+            112,
+            350,
+            300,
+            24,
         );
         let left_radio = create_control(
-            window, instance, dpi, "BUTTON", "Левая",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW, 0,
-            ID_LEFT, 112, 385, 166, 38,
+            window,
+            instance,
+            dpi,
+            "BUTTON",
+            "Левая",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW,
+            0,
+            ID_LEFT,
+            112,
+            385,
+            166,
+            38,
         );
         let right_radio = create_control(
-            window, instance, dpi, "BUTTON", "Правая",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0,
-            ID_RIGHT, 292, 385, 170, 38,
+            window,
+            instance,
+            dpi,
+            "BUTTON",
+            "Правая",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            0,
+            ID_RIGHT,
+            292,
+            385,
+            170,
+            38,
         );
         let start_button = create_control(
-            window, instance, dpi, "BUTTON", "Питание",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0,
-            ID_START, 600, 136, 280, 280,
+            window,
+            instance,
+            dpi,
+            "BUTTON",
+            "Питание",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            0,
+            ID_START,
+            600,
+            136,
+            280,
+            280,
         );
         let target_label = create_control(
-            window, instance, dpi, "STATIC", "Windows · SendInput     ⌄",
-            WS_CHILD | WS_VISIBLE | SS_CENTER, 0, ID_TARGET, 596, 26, 288, 42,
+            window,
+            instance,
+            dpi,
+            "STATIC",
+            "Windows · SendInput     ⌄",
+            WS_CHILD | WS_VISIBLE | SS_CENTER,
+            0,
+            ID_TARGET,
+            596,
+            26,
+            288,
+            42,
         );
         let status_label = create_control(
-            window, instance, dpi, "STATIC", "● ГОТОВ · F6",
-            WS_CHILD | WS_VISIBLE | SS_CENTER, 0, ID_STATUS, 596, 444, 288, 24,
+            window,
+            instance,
+            dpi,
+            "STATIC",
+            "● ГОТОВ · F6",
+            WS_CHILD | WS_VISIBLE | SS_CENTER,
+            0,
+            ID_STATUS,
+            596,
+            444,
+            288,
+            24,
         );
         let counter_label = create_control(
-            window, instance, dpi, "STATIC", "Кликов: 0",
-            WS_CHILD | WS_VISIBLE | SS_CENTER, 0, ID_COUNTER, 596, 474, 288, 22,
+            window,
+            instance,
+            dpi,
+            "STATIC",
+            "Кликов: 0",
+            WS_CHILD | WS_VISIBLE | SS_CENTER,
+            0,
+            ID_COUNTER,
+            596,
+            474,
+            288,
+            22,
         );
         let hint = create_control(
-            window, instance, dpi, "STATIC", "F6 — запуск / остановка",
-            WS_CHILD | WS_VISIBLE | SS_CENTER, 0, ID_HINT, 596, 526, 288, 22,
+            window,
+            instance,
+            dpi,
+            "STATIC",
+            "F6 — запуск / остановка",
+            WS_CHILD | WS_VISIBLE | SS_CENTER,
+            0,
+            ID_HINT,
+            596,
+            526,
+            288,
+            22,
         );
 
         let title_font = create_ui_font(-30, FW_SEMIBOLD, dpi);
@@ -759,9 +908,8 @@ impl AppState {
         };
 
         state.load_application_icon();
-        state.hotkey_registered = unsafe {
-            RegisterHotKey(window, HOTKEY_ID, MOD_NOREPEAT, VK_F6) != 0
-        };
+        state.hotkey_registered =
+            unsafe { RegisterHotKey(window, HOTKEY_ID, MOD_NOREPEAT, VK_F6) != 0 };
         state.timer_registered = unsafe { SetTimer(window, TIMER_ID, 100, None) != 0 };
         state.update_mode_controls();
         state.update_idle_status();
@@ -903,10 +1051,7 @@ impl AppState {
         unsafe {
             EnableWindow(self.maximum_radio, win_bool(!is_running));
             EnableWindow(self.custom_radio, win_bool(!is_running));
-            EnableWindow(
-                self.cps_edit,
-                win_bool(!is_running && !self.is_maximum),
-            );
+            EnableWindow(self.cps_edit, win_bool(!is_running && !self.is_maximum));
             EnableWindow(self.left_radio, win_bool(!is_running));
             EnableWindow(self.right_radio, win_bool(!is_running));
         }
@@ -1008,7 +1153,17 @@ impl AppState {
             FillRect(hdc, &active_mark, self.accent_brush);
 
             if !self.large_icon.is_null() {
-                DrawIconEx(hdc, px(16), px(18), self.large_icon, px(36), px(36), 0, null_mut(), 0);
+                DrawIconEx(
+                    hdc,
+                    px(16),
+                    px(18),
+                    self.large_icon,
+                    px(36),
+                    px(36),
+                    0,
+                    null_mut(),
+                    0,
+                );
             }
             let old_font = SelectObject(hdc, self.nav_font as HGDIOBJ);
             SetTextColor(hdc, COLOR_CYAN);
@@ -1102,7 +1257,11 @@ impl AppState {
                 } else {
                     self.option_brush
                 };
-                let outer_pen = if running { self.accent_pen } else { self.border_pen };
+                let outer_pen = if running {
+                    self.accent_pen
+                } else {
+                    self.border_pen
+                };
                 let old_brush = SelectObject(hdc, outer_brush as HGDIOBJ);
                 let old_pen = SelectObject(hdc, outer_pen as HGDIOBJ);
                 Ellipse(
@@ -1133,7 +1292,11 @@ impl AppState {
                 );
 
                 SelectObject(hdc, self.option_brush as HGDIOBJ);
-                let center_pen = if running { self.accent_pen } else { self.border_pen };
+                let center_pen = if running {
+                    self.accent_pen
+                } else {
+                    self.border_pen
+                };
                 SelectObject(hdc, center_pen as HGDIOBJ);
                 Ellipse(
                     hdc,
@@ -1164,7 +1327,11 @@ impl AppState {
 
                 SelectObject(hdc, self.button_font as HGDIOBJ);
                 SetTextColor(hdc, COLOR_TEXT);
-                let caption = wide(if running { "ОСТАНОВИТЬ" } else { "НАЖМИТЕ ДЛЯ СТАРТА" });
+                let caption = wide(if running {
+                    "ОСТАНОВИТЬ"
+                } else {
+                    "НАЖМИТЕ ДЛЯ СТАРТА"
+                });
                 let mut caption_rect = Rect {
                     left: bounds.left + px(48),
                     top: center_y + px(20),
@@ -1231,7 +1398,11 @@ impl AppState {
                 } else {
                     self.option_brush
                 };
-                let pen = if selected { self.accent_pen } else { self.border_pen };
+                let pen = if selected {
+                    self.accent_pen
+                } else {
+                    self.border_pen
+                };
                 let old_brush = SelectObject(hdc, fill as HGDIOBJ);
                 let old_pen = SelectObject(hdc, pen as HGDIOBJ);
                 RoundRect(
@@ -1316,12 +1487,7 @@ impl AppState {
 
         if !self.large_icon.is_null() {
             unsafe {
-                SendMessageW(
-                    self.window,
-                    WM_SETICON,
-                    ICON_BIG,
-                    self.large_icon as isize,
-                );
+                SendMessageW(self.window, WM_SETICON, ICON_BIG, self.large_icon as isize);
             }
         }
         if !self.small_icon.is_null() {
@@ -1493,7 +1659,11 @@ fn system_dpi() -> u32 {
     unsafe {
         ReleaseDC(null_mut(), dc);
     }
-    if dpi > 0 { dpi as u32 } else { BASE_DPI }
+    if dpi > 0 {
+        dpi as u32
+    } else {
+        BASE_DPI
+    }
 }
 
 fn create_ui_font(height: i32, weight: i32, dpi: u32) -> HFONT {
@@ -1575,7 +1745,11 @@ fn read_text(control: HWND) -> String {
 }
 
 fn win_bool(value: bool) -> BOOL {
-    if value { 1 } else { 0 }
+    if value {
+        1
+    } else {
+        0
+    }
 }
 
 fn show_message(owner: HWND, message: &str, flags: UINT) {
@@ -1600,13 +1774,8 @@ unsafe fn app_state_ptr(window: HWND) -> *mut AppState {
 
 fn find_icon_path() -> Option<PathBuf> {
     let mut buffer = vec![0u16; 32_768];
-    let length = unsafe {
-        GetModuleFileNameW(
-            null_mut(),
-            buffer.as_mut_ptr(),
-            buffer.len() as u32,
-        )
-    } as usize;
+    let length = unsafe { GetModuleFileNameW(null_mut(), buffer.as_mut_ptr(), buffer.len() as u32) }
+        as usize;
     if length == 0 || length >= buffer.len() {
         return None;
     }

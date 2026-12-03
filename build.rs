@@ -89,9 +89,8 @@ fn find_in_windows_kit(program_files: &Path) -> Option<PathBuf> {
         .collect();
     // Sort by numeric version components so the newest SDK wins: a plain
     // string comparison would rank "10.0.9200.0" above "10.0.26100.0".
-    version_dirs.sort_by(|left, right| {
-        version_key(right.file_name()).cmp(&version_key(left.file_name()))
-    });
+    version_dirs
+        .sort_by(|left, right| version_key(right.file_name()).cmp(&version_key(left.file_name())));
 
     version_dirs
         .into_iter()
