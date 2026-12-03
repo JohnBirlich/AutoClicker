@@ -1,0 +1,19 @@
+# Normalize line endings: keep the repository LF-based; Windows checkouts
+# get CRLF via git's autocrlf where configured.
+* text=auto
+
+# Source and metadata are always LF in the repository.
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.ps1 text eol=lf
+*.rc text eol=lf
+*.mac text eol=lf
+LICENSE text
+
+# Binary assets.
+*.ico binary
+*.png binary
+*.exe binary
+*.zip binary
