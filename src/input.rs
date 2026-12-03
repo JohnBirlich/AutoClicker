@@ -158,14 +158,8 @@ mod tests {
     #[test]
     fn maximum_batch_alternates_down_and_up() {
         let cases = [
-            (
-                MouseButton::Left,
-                (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-            ),
-            (
-                MouseButton::Right,
-                (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            ),
+            (MouseButton::Left, (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)),
+            (MouseButton::Right, (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)),
         ];
         for (button, (down, up)) in cases {
             let batch = maximum_click_batch(button);
@@ -199,14 +193,8 @@ mod tests {
 
     #[test]
     fn button_flags_map_to_the_right_events() {
-        assert_eq!(
-            button_flags(MouseButton::Left),
-            (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
-        );
-        assert_eq!(
-            button_flags(MouseButton::Right),
-            (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
-        );
+        assert_eq!(button_flags(MouseButton::Left), (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP));
+        assert_eq!(button_flags(MouseButton::Right), (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP));
     }
 
     #[test]

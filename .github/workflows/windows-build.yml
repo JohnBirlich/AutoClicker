@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - 'arena/**'
+      - main
   pull_request:
     branches:
       - main
@@ -19,6 +20,37 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      # Report-only: surfaces lints in the job log without failing the build.
+      # Add `-- -D warnings` here once the reported lints are cleaned up.
+      - name: Clippy (report)
+        run: cargo clippy --all-targets --message-format=short
+
+  core-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run platform-neutral tests
+        run: cargo test
+
   build-windows-x64:
     runs-on: windows-latest
     steps:
