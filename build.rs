@@ -1,5 +1,5 @@
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -87,10 +87,25 @@ fn find_in_windows_kit(program_files: &Path) -> Option<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
         .collect();
-    version_dirs.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
+    // Sort by numeric version components so the newest SDK wins: a plain
+    // string comparison would rank "10.0.9200.0" above "10.0.26100.0".
+    version_dirs.sort_by(|left, right| {
+        version_key(right.file_name()).cmp(&version_key(left.file_name()))
+    });
 
     version_dirs
         .into_iter()
         .map(|version| version.join("x64").join("rc.exe"))
         .find(|candidate| candidate.is_file())
+}
+
+fn version_key(name: Option<&OsStr>) -> Vec<u64> {
+    match name {
+        Some(name) => name
+            .to_string_lossy()
+            .split('.')
+            .filter_map(|part| part.parse().ok())
+            .collect(),
+        None => Vec::new(),
+    }
 }

@@ -214,6 +214,12 @@ extern "system" {
     fn SetThreadPriority(thread: *mut c_void, priority: i32) -> BOOL;
 }
 
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(period: UINT) -> BOOL;
+    fn timeEndPeriod(period: UINT) -> BOOL;
+}
+
 #[link(name = "gdi32")]
 extern "system" {
     fn GetDeviceCaps(hdc: HDC, index: i32) -> i32;
@@ -383,6 +389,7 @@ struct AppState {
     worker_failed: Arc<AtomicBool>,
     last_sample_clicks: u64,
     last_sample_at: Instant,
+    shown_clicks: u64,
     worker: Option<JoinHandle<()>>,
     hotkey_registered: bool,
     timer_registered: bool,
@@ -412,6 +419,12 @@ struct AppState {
 pub fn run() {
     unsafe {
         SetProcessDPIAware();
+        // The default Windows timer interrupt (~15.6 ms) makes short sleeps
+        // overshoot badly, which would throttle fixed-rate modes far below the
+        // requested CPS. Raising the timer resolution to 1 ms keeps the
+        // spin/sleep scheduling in `wait_until` accurate; it is lowered again
+        // when the message loop exits.
+        let timer_resolution_raised = timeBeginPeriod(1) >= 0;
         let dpi = system_dpi();
         let instance = GetModuleHandleW(null());
         let class_name = wide("AutoClickerMainWindow");
@@ -504,6 +517,9 @@ pub fn run() {
 
         UnregisterClassW(class_name.as_ptr(), instance);
         DeleteObject(class_background);
+        if timer_resolution_raised {
+            timeEndPeriod(1);
+        }
     }
 }
 
@@ -752,6 +768,7 @@ impl AppState {
             worker_failed: Arc::new(AtomicBool::new(false)),
             last_sample_clicks: 0,
             last_sample_at: Instant::now(),
+            shown_clicks: 0,
             worker: None,
             hotkey_registered: false,
             timer_registered: false,
@@ -860,7 +877,13 @@ impl AppState {
 
     fn refresh(&mut self) {
         let clicks = self.click_count.load(Ordering::Relaxed);
-        self.set_counter(&format!("Кликов: {clicks}"));
+        // Only touch the label when the value changed: the timer fires every
+        // 100 ms and SetWindowTextW would invalidate and redraw the static
+        // control ten times per second even while the app is idle.
+        if clicks != self.shown_clicks {
+            self.shown_clicks = clicks;
+            self.set_counter(&format!("Кликов: {clicks}"));
+        }
 
         if self.worker.is_some() && self.running.load(Ordering::Acquire) {
             let now = Instant::now();
@@ -1197,8 +1220,12 @@ impl AppState {
                     "МАКСИМУМ".to_owned()
                 } else {
                     let requested = read_text(self.cps_edit);
-                    let short_rate = if requested.len() > 10 {
-                        format!("{}…", &requested[..9])
+                    // Count and slice by chars, not bytes: with panic = "abort"
+                    // a mis-slice here would kill the whole process over a
+                    // cosmetic label, so never index the string blindly.
+                    let short_rate = if requested.chars().count() > 10 {
+                        let truncated: String = requested.chars().take(9).collect();
+                        format!("{truncated}…")
                     } else {
                         requested
                     };
