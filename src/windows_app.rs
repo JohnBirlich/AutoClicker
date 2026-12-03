@@ -1,6 +1,6 @@
 #![allow(non_camel_case_types)]
 
-use crate::clicker::{parse_cps, SpeedMode};
+use crate::clicker::{format_count, parse_cps, SpeedMode};
 use crate::input::{
     absolute_mouse_coords, button_flags, click_events, key_input, maximum_click_batch, mouse_event,
     mouse_input, scale_value, wait_until, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
@@ -322,8 +322,6 @@ const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
 const WS_GROUP: u32 = 0x0002_0000;
-const SS_CENTER: u32 = 0x0001;
-const SS_RIGHT: u32 = 0x0002;
 const BS_OWNERDRAW: u32 = 0x0000_000B;
 const ES_AUTOHSCROLL: u32 = 0x0000_0080;
 const ES_NUMBER: u32 = 0x0000_2000;
@@ -339,7 +337,6 @@ const WM_PAINT: UINT = 0x000F;
 const WM_SETFONT: UINT = 0x0030;
 const EM_SETLIMITTEXT: UINT = 0x00C5;
 const WM_CTLCOLOREDIT: UINT = 0x0133;
-const WM_CTLCOLORSTATIC: UINT = 0x0138;
 const WM_SETICON: UINT = 0x0080;
 const WM_NCDESTROY: UINT = 0x0082;
 const WM_TIMER: UINT = 0x0113;
@@ -390,9 +387,12 @@ const LR_LOADFROMFILE: UINT = 0x0010;
 const ODS_SELECTED: u32 = 0x0001;
 const ODS_DISABLED: u32 = 0x0004;
 const ODS_FOCUS: u32 = 0x0010;
+const DT_LEFT: u32 = 0x0000;
 const DT_CENTER: u32 = 0x0001;
+const DT_RIGHT: u32 = 0x0002;
 const DT_VCENTER: u32 = 0x0004;
 const DT_SINGLELINE: u32 = 0x0020;
+const DT_CALCRECT: u32 = 0x0400;
 const GDI_OPAQUE: i32 = 2;
 const GDI_TRANSPARENT: i32 = 1;
 const PS_SOLID: i32 = 0;
@@ -408,17 +408,21 @@ const fn rgb(red: u32, green: u32, blue: u32) -> u32 {
     red | (green << 8) | (blue << 16)
 }
 
-const COLOR_BACKGROUND: u32 = rgb(22, 25, 32);
-const COLOR_LEFT_PANEL: u32 = rgb(25, 27, 33);
-const COLOR_RAIL: u32 = rgb(14, 16, 21);
-const COLOR_CARD: u32 = rgb(35, 39, 48);
-const COLOR_OPTION: u32 = rgb(45, 50, 61);
-const COLOR_BORDER: u32 = rgb(58, 64, 77);
-const COLOR_CYAN: u32 = rgb(34, 211, 238);
-const COLOR_CYAN_DARK: u32 = rgb(8, 119, 145);
-const COLOR_TEXT: u32 = rgb(240, 244, 248);
-const COLOR_MUTED: u32 = rgb(148, 159, 177);
+// "Deep indigo" design language: one flat background, raised surface cards,
+// indigo accent, and semantic colors for state (green = running, red =
+// recording, amber = loop).
+const COLOR_BACKGROUND: u32 = rgb(11, 14, 26);
+const COLOR_SURFACE: u32 = rgb(20, 26, 46);
+const COLOR_SURFACE_2: u32 = rgb(28, 35, 64);
+const COLOR_BORDER: u32 = rgb(38, 47, 77);
+const COLOR_ACCENT: u32 = rgb(99, 102, 241);
+const COLOR_ACCENT_SOFT: u32 = rgb(129, 140, 248);
+const COLOR_PRESSED: u32 = rgb(49, 58, 92);
+const COLOR_TEXT: u32 = rgb(232, 234, 246);
+const COLOR_MUTED: u32 = rgb(139, 147, 184);
+const COLOR_GREEN: u32 = rgb(52, 211, 153);
 const COLOR_RED: u32 = rgb(248, 113, 113);
+const COLOR_AMBER: u32 = rgb(251, 191, 36);
 
 const HOTKEY_ID: i32 = 1;
 const HOTKEY_RECORD_ID: i32 = 2;
@@ -432,18 +436,24 @@ const ID_RECORD: u16 = 1006;
 const ID_PLAY: u16 = 1007;
 const ID_STOP: u16 = 1008;
 const ID_LOOP: u16 = 1009;
-const ID_HEADING: u16 = 1101;
-const ID_SUBTITLE: u16 = 1102;
-const ID_SPEED_LABEL: u16 = 1103;
-const ID_CPS_LABEL: u16 = 1104;
-const ID_CPS_RANGE: u16 = 1105;
-const ID_MOUSE_LABEL: u16 = 1106;
-const ID_STATUS: u16 = 1107;
-const ID_COUNTER: u16 = 1108;
+const ID_MIDDLE: u16 = 1010;
 const ID_CPS_EDIT: u16 = 1110;
-const ID_TARGET: u16 = 1111;
-const ID_HINT: u16 = 1112;
-const ID_MACRO_LABEL: u16 = 1113;
+
+// Base layout metrics of the redesigned window (scaled by DPI at runtime).
+const CLIENT_WIDTH: i32 = 960;
+const CLIENT_HEIGHT: i32 = 600;
+const STATUS_PILL: Rect = Rect {
+    left: 756,
+    top: 20,
+    right: 936,
+    bottom: 56,
+};
+const STATS_PANEL: Rect = Rect {
+    left: 568,
+    top: 412,
+    right: 928,
+    bottom: 488,
+};
 const THREAD_PRIORITY_NORMAL: i32 = 0;
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 const CPS_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
@@ -451,27 +461,17 @@ const CPS_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
 struct AppState {
     window: HWND,
     dpi: u32,
-    heading_label: HWND,
-    subtitle_label: HWND,
-    speed_label: HWND,
     maximum_radio: HWND,
     custom_radio: HWND,
-    cps_label: HWND,
-    cps_range_label: HWND,
     cps_edit: HWND,
-    mouse_label: HWND,
     left_radio: HWND,
     right_radio: HWND,
-    macro_label: HWND,
+    middle_radio: HWND,
     record_button: HWND,
     play_button: HWND,
     stop_button: HWND,
     loop_button: HWND,
     start_button: HWND,
-    target_label: HWND,
-    status_label: HWND,
-    counter_label: HWND,
-    hint_label: HWND,
     /// Base (unscaled) client rectangles of every child control, used to
     /// re-lay the UI out when the window moves to a monitor with a
     /// different DPI.
@@ -491,29 +491,33 @@ struct AppState {
     macro_running: Arc<AtomicBool>,
     loop_flag: Arc<AtomicBool>,
     loop_enabled: bool,
+    /// Painted text that used to live in STATIC child controls; the
+    /// redesigned UI draws all labels itself.
+    macro_info: String,
+    cps_text: String,
+    status_text: String,
+    status_color: u32,
     hotkey_registered: bool,
     record_hotkey_registered: bool,
     timer_registered: bool,
     is_maximum: bool,
     mouse_button: MouseButton,
     record_brush: HBRUSH,
+    amber_brush: HBRUSH,
     background_brush: HBRUSH,
-    left_brush: HBRUSH,
-    rail_brush: HBRUSH,
     card_brush: HBRUSH,
     option_brush: HBRUSH,
     accent_brush: HBRUSH,
     stop_brush: HBRUSH,
     border_pen: HPEN,
     accent_pen: HPEN,
-    title_font: HFONT,
+    header_font: HFONT,
     section_font: HFONT,
-    body_font: HFONT,
     small_font: HFONT,
     button_font: HFONT,
     value_font: HFONT,
+    stat_font: HFONT,
     power_font: HFONT,
-    nav_font: HFONT,
     large_icon: HICON,
     small_icon: HICON,
 }
@@ -573,8 +577,8 @@ pub fn run() {
         let mut rect = Rect {
             left: 0,
             top: 0,
-            right: scale_value(980, dpi),
-            bottom: scale_value(620, dpi),
+            right: scale_value(CLIENT_WIDTH, dpi),
+            bottom: scale_value(CLIENT_HEIGHT, dpi),
         };
         AdjustWindowRect(&mut rect, style, 0);
 
@@ -685,7 +689,7 @@ unsafe extern "system" fn window_proc(
                     let state = unsafe { &mut *state_ptr };
                     match command_id {
                         ID_START => state.toggle_clicking(),
-                        ID_MAXIMUM | ID_CUSTOM | ID_LEFT | ID_RIGHT => {
+                        ID_MAXIMUM | ID_CUSTOM | ID_LEFT | ID_RIGHT | ID_MIDDLE => {
                             state.select_option(command_id);
                         }
                         ID_RECORD => state.toggle_recording(),
@@ -715,14 +719,6 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_ERASEBKGND => 1,
-        WM_CTLCOLORSTATIC => {
-            let state_ptr = unsafe { app_state_ptr(window) };
-            if !state_ptr.is_null() {
-                unsafe { &*state_ptr }.color_static(w_param as HDC, l_param as HWND) as LRESULT
-            } else {
-                0
-            }
-        }
         WM_CTLCOLOREDIT => {
             let state_ptr = unsafe { app_state_ptr(window) };
             if !state_ptr.is_null() {
@@ -796,39 +792,28 @@ extern "system" {
 
 impl AppState {
     fn new(window: HWND, instance: HINSTANCE, dpi: u32) -> Self {
-        let title_font = create_ui_font(-30, FW_SEMIBOLD, dpi);
-        let section_font = create_ui_font(-17, FW_SEMIBOLD, dpi);
-        let body_font = create_ui_font(-16, FW_NORMAL, dpi);
-        let small_font = create_ui_font(-14, FW_NORMAL, dpi);
-        let button_font = create_ui_font(-16, FW_SEMIBOLD, dpi);
-        let value_font = create_ui_font(-24, FW_SEMIBOLD, dpi);
-        let power_font = create_ui_font_family(-62, FW_NORMAL, dpi, "Segoe UI Symbol");
-        let nav_font = create_ui_font_family(-24, FW_NORMAL, dpi, "Segoe UI Symbol");
+        let header_font = create_ui_font(-22, FW_SEMIBOLD, dpi);
+        let section_font = create_ui_font(-15, FW_SEMIBOLD, dpi);
+        let small_font = create_ui_font(-13, FW_NORMAL, dpi);
+        let button_font = create_ui_font(-15, FW_SEMIBOLD, dpi);
+        let value_font = create_ui_font(-20, FW_SEMIBOLD, dpi);
+        let stat_font = create_ui_font(-30, FW_SEMIBOLD, dpi);
+        let power_font = create_ui_font_family(-56, FW_NORMAL, dpi, "Segoe UI Symbol");
 
         let mut state = Self {
             window,
             dpi,
-            heading_label: null_mut(),
-            subtitle_label: null_mut(),
-            speed_label: null_mut(),
             maximum_radio: null_mut(),
             custom_radio: null_mut(),
-            cps_label: null_mut(),
-            cps_range_label: null_mut(),
             cps_edit: null_mut(),
-            mouse_label: null_mut(),
             left_radio: null_mut(),
             right_radio: null_mut(),
-            macro_label: null_mut(),
+            middle_radio: null_mut(),
             record_button: null_mut(),
             play_button: null_mut(),
             stop_button: null_mut(),
             loop_button: null_mut(),
             start_button: null_mut(),
-            target_label: null_mut(),
-            status_label: null_mut(),
-            counter_label: null_mut(),
-            hint_label: null_mut(),
             layout: Vec::new(),
             running: Arc::new(AtomicBool::new(false)),
             click_count: Arc::new(AtomicU64::new(0)),
@@ -845,29 +830,31 @@ impl AppState {
             macro_running: Arc::new(AtomicBool::new(false)),
             loop_flag: Arc::new(AtomicBool::new(false)),
             loop_enabled: false,
+            macro_info: "макрос не загружен".to_owned(),
+            cps_text: "—".to_owned(),
+            status_text: "● ГОТОВ".to_owned(),
+            status_color: COLOR_MUTED,
             hotkey_registered: false,
             record_hotkey_registered: false,
             timer_registered: false,
             is_maximum: true,
             mouse_button: MouseButton::Left,
             record_brush: unsafe { CreateSolidBrush(COLOR_RED) },
+            amber_brush: unsafe { CreateSolidBrush(COLOR_AMBER) },
             background_brush: unsafe { CreateSolidBrush(COLOR_BACKGROUND) },
-            left_brush: unsafe { CreateSolidBrush(COLOR_LEFT_PANEL) },
-            rail_brush: unsafe { CreateSolidBrush(COLOR_RAIL) },
-            card_brush: unsafe { CreateSolidBrush(COLOR_CARD) },
-            option_brush: unsafe { CreateSolidBrush(COLOR_OPTION) },
-            accent_brush: unsafe { CreateSolidBrush(COLOR_CYAN) },
-            stop_brush: unsafe { CreateSolidBrush(COLOR_CYAN_DARK) },
+            card_brush: unsafe { CreateSolidBrush(COLOR_SURFACE) },
+            option_brush: unsafe { CreateSolidBrush(COLOR_SURFACE_2) },
+            accent_brush: unsafe { CreateSolidBrush(COLOR_ACCENT) },
+            stop_brush: unsafe { CreateSolidBrush(COLOR_PRESSED) },
             border_pen: unsafe { CreatePen(PS_SOLID, scale_value(1, dpi).max(1), COLOR_BORDER) },
-            accent_pen: unsafe { CreatePen(PS_SOLID, scale_value(2, dpi).max(1), COLOR_CYAN) },
-            title_font,
+            accent_pen: unsafe { CreatePen(PS_SOLID, scale_value(2, dpi).max(1), COLOR_ACCENT) },
+            header_font,
             section_font,
-            body_font,
             small_font,
             button_font,
             value_font,
+            stat_font,
             power_font,
-            nav_font,
             large_icon: null_mut(),
             small_icon: null_mut(),
         };
@@ -887,50 +874,20 @@ impl AppState {
         state
     }
 
+    /// Creates the interactive controls of the redesigned layout. Everything
+    /// else (labels, cards, pills, stat tiles) is painted in `paint`, so the
+    /// only child windows are the ones that need focus or text input.
     fn create_controls(&mut self, instance: HINSTANCE) {
-        self.heading_label = self.add_control(
-            instance,
-            "STATIC",
-            "Управление",
-            WS_CHILD | WS_VISIBLE,
-            ID_HEADING,
-            104,
-            34,
-            360,
-            44,
-        );
-        self.subtitle_label = self.add_control(
-            instance,
-            "STATIC",
-            "Автокликер · быстрый ввод",
-            WS_CHILD | WS_VISIBLE,
-            ID_SUBTITLE,
-            104,
-            79,
-            360,
-            24,
-        );
-        self.speed_label = self.add_control(
-            instance,
-            "STATIC",
-            "Скорость кликов",
-            WS_CHILD | WS_VISIBLE,
-            ID_SPEED_LABEL,
-            112,
-            136,
-            300,
-            24,
-        );
         self.maximum_radio = self.add_control(
             instance,
             "BUTTON",
             "Максимум",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW,
             ID_MAXIMUM,
-            112,
-            170,
-            166,
-            42,
+            48,
+            146,
+            228,
+            36,
         );
         self.custom_radio = self.add_control(
             instance,
@@ -938,32 +895,10 @@ impl AppState {
             "Своя частота",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             ID_CUSTOM,
-            292,
-            170,
-            170,
-            42,
-        );
-        self.cps_label = self.add_control(
-            instance,
-            "STATIC",
-            "Кликов в секунду",
-            WS_CHILD | WS_VISIBLE,
-            ID_CPS_LABEL,
-            112,
-            231,
-            160,
-            20,
-        );
-        self.cps_range_label = self.add_control(
-            instance,
-            "STATIC",
-            "CPS · без лимита",
-            WS_CHILD | WS_VISIBLE | SS_RIGHT,
-            ID_CPS_RANGE,
-            286,
-            231,
-            176,
-            20,
+            284,
+            146,
+            228,
+            36,
         );
         self.cps_edit = self.add_control(
             instance,
@@ -971,21 +906,10 @@ impl AppState {
             "1000",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
             ID_CPS_EDIT,
-            126,
-            264,
-            322,
-            38,
-        );
-        self.mouse_label = self.add_control(
-            instance,
-            "STATIC",
-            "Кнопка мыши",
-            WS_CHILD | WS_VISIBLE,
-            ID_MOUSE_LABEL,
-            112,
-            350,
-            300,
-            24,
+            48,
+            228,
+            464,
+            36,
         );
         self.left_radio = self.add_control(
             instance,
@@ -993,10 +917,10 @@ impl AppState {
             "Левая",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW,
             ID_LEFT,
-            112,
-            385,
-            166,
-            38,
+            48,
+            342,
+            149,
+            32,
         );
         self.right_radio = self.add_control(
             instance,
@@ -1004,21 +928,21 @@ impl AppState {
             "Правая",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             ID_RIGHT,
-            292,
-            385,
-            170,
-            38,
+            205,
+            342,
+            149,
+            32,
         );
-        self.macro_label = self.add_control(
+        self.middle_radio = self.add_control(
             instance,
-            "STATIC",
-            "Макрос",
-            WS_CHILD | WS_VISIBLE,
-            ID_MACRO_LABEL,
-            112,
-            470,
-            200,
-            24,
+            "BUTTON",
+            "Средняя",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            ID_MIDDLE,
+            362,
+            342,
+            150,
+            32,
         );
         self.record_button = self.add_control(
             instance,
@@ -1026,9 +950,9 @@ impl AppState {
             "Запись",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW,
             ID_RECORD,
-            104,
-            502,
-            84,
+            44,
+            456,
+            112,
             44,
         );
         self.play_button = self.add_control(
@@ -1037,9 +961,9 @@ impl AppState {
             "Играть",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             ID_PLAY,
-            196,
-            502,
-            84,
+            164,
+            456,
+            112,
             44,
         );
         self.stop_button = self.add_control(
@@ -1048,9 +972,9 @@ impl AppState {
             "Стоп",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             ID_STOP,
-            288,
-            502,
-            84,
+            284,
+            456,
+            112,
             44,
         );
         self.loop_button = self.add_control(
@@ -1059,9 +983,9 @@ impl AppState {
             "Цикл",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             ID_LOOP,
-            380,
-            502,
-            84,
+            404,
+            456,
+            112,
             44,
         );
         self.start_button = self.add_control(
@@ -1070,54 +994,10 @@ impl AppState {
             "Питание",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             ID_START,
-            600,
-            136,
-            280,
-            280,
-        );
-        self.target_label = self.add_control(
-            instance,
-            "STATIC",
-            "Windows · SendInput     ⌄",
-            WS_CHILD | WS_VISIBLE | SS_CENTER,
-            ID_TARGET,
-            596,
-            26,
-            288,
-            42,
-        );
-        self.status_label = self.add_control(
-            instance,
-            "STATIC",
-            "● ГОТОВ · F6",
-            WS_CHILD | WS_VISIBLE | SS_CENTER,
-            ID_STATUS,
-            596,
-            444,
-            288,
-            24,
-        );
-        self.counter_label = self.add_control(
-            instance,
-            "STATIC",
-            "Кликов: 0",
-            WS_CHILD | WS_VISIBLE | SS_CENTER,
-            ID_COUNTER,
-            596,
-            474,
-            288,
-            22,
-        );
-        self.hint_label = self.add_control(
-            instance,
-            "STATIC",
-            "F6 — клики · F7 — запись",
-            WS_CHILD | WS_VISIBLE | SS_CENTER,
-            ID_HINT,
-            596,
-            526,
-            288,
-            22,
+            620,
+            112,
+            256,
+            256,
         );
     }
 
@@ -1154,31 +1034,17 @@ impl AppState {
     fn assign_fonts(&self) {
         unsafe {
             SendMessageW(self.cps_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
-            SendMessageW(self.heading_label, WM_SETFONT, self.title_font as usize, 1);
-            SendMessageW(self.subtitle_label, WM_SETFONT, self.body_font as usize, 1);
-            SendMessageW(self.speed_label, WM_SETFONT, self.section_font as usize, 1);
-            SendMessageW(self.mouse_label, WM_SETFONT, self.section_font as usize, 1);
-            SendMessageW(self.macro_label, WM_SETFONT, self.section_font as usize, 1);
-            for control in [
-                self.cps_label,
-                self.cps_range_label,
-                self.status_label,
-                self.counter_label,
-                self.hint_label,
-            ] {
-                SendMessageW(control, WM_SETFONT, self.small_font as usize, 1);
-            }
             SendMessageW(self.cps_edit, WM_SETFONT, self.value_font as usize, 1);
-            SendMessageW(self.target_label, WM_SETFONT, self.body_font as usize, 1);
         }
     }
+
     fn toggle_clicking(&mut self) {
         if self.recording {
-            self.set_status("● ЗАПИСЬ МАКРОСА");
+            self.set_status("● ЗАПИСЬ МАКРОСА", COLOR_RED);
             return;
         }
         if self.macro_playback.is_some() {
-            self.set_status("● ВОСПРОИЗВЕДЕНИЕ МАКРОСА");
+            self.set_status("● ВОСПРОИЗВЕДЕНИЕ МАКРОСА", COLOR_ACCENT);
             return;
         }
         if self.worker.is_some() {
@@ -1215,13 +1081,13 @@ impl AppState {
             Ok(worker) => {
                 self.worker = Some(worker);
                 self.set_running_controls(true);
-                self.set_status("● ЗАПУЩЕНО");
+                self.set_status("● ЗАПУЩЕНО", COLOR_GREEN);
                 self.repaint();
             }
             Err(_) => {
                 self.running.store(false, Ordering::Release);
                 self.set_running_controls(false);
-                self.set_status("● ОШИБКА ПОТОКА");
+                self.set_status("● ОШИБКА ПОТОКА", COLOR_RED);
                 show_message(
                     self.window,
                     "Не удалось запустить рабочий поток автокликера.",
@@ -1237,11 +1103,12 @@ impl AppState {
             let _ = worker.join();
         }
         let failed = self.worker_failed.swap(false, Ordering::AcqRel);
+        self.cps_text = "—".to_owned();
         self.set_running_controls(false);
 
         if !shutting_down {
             if failed {
-                self.set_status("● ОШИБКА · ПРАВА");
+                self.set_status("● ОШИБКА · ПРАВА", COLOR_RED);
             } else {
                 self.update_idle_status();
             }
@@ -1251,12 +1118,12 @@ impl AppState {
 
     fn refresh(&mut self) {
         let clicks = self.click_count.load(Ordering::Relaxed);
-        // Only touch the label when the value changed: the timer fires every
-        // 100 ms and SetWindowTextW would invalidate and redraw the static
-        // control ten times per second even while the app is idle.
+        // Only invalidate the stat tiles when the value changed: the timer
+        // fires every 100 ms and redrawing them ten times per second while
+        // the app is idle would be waste.
         if clicks != self.shown_clicks {
             self.shown_clicks = clicks;
-            self.set_counter(&format!("Кликов: {clicks}"));
+            self.invalidate_stats();
         }
 
         if self.worker.is_some() && self.running.load(Ordering::Acquire) {
@@ -1265,7 +1132,9 @@ impl AppState {
             if elapsed >= CPS_SAMPLE_WINDOW {
                 let delta = clicks.saturating_sub(self.last_sample_clicks);
                 let cps = (u128::from(delta) * 1_000_000_000 / elapsed.as_nanos()) as u64;
-                self.set_status(&format!("● {cps} CPS"));
+                self.set_status(&format!("● {cps} CPS"), COLOR_GREEN);
+                self.cps_text = cps.to_string();
+                self.invalidate_stats();
                 self.last_sample_clicks = clicks;
                 self.last_sample_at = now;
             }
@@ -1279,6 +1148,7 @@ impl AppState {
             if let Some(worker) = self.macro_playback.take() {
                 let _ = worker.join();
             }
+            self.cps_text = "—".to_owned();
             self.update_macro_controls();
             self.update_idle_status();
             self.repaint();
@@ -1293,6 +1163,7 @@ impl AppState {
             EnableWindow(self.custom_radio, win_bool(!is_running));
             EnableWindow(self.left_radio, win_bool(!is_running));
             EnableWindow(self.right_radio, win_bool(!is_running));
+            EnableWindow(self.middle_radio, win_bool(!is_running));
         }
         self.repaint();
     }
@@ -1306,6 +1177,7 @@ impl AppState {
             ID_CUSTOM => self.is_maximum = false,
             ID_LEFT => self.mouse_button = MouseButton::Left,
             ID_RIGHT => self.mouse_button = MouseButton::Right,
+            ID_MIDDLE => self.mouse_button = MouseButton::Middle,
             _ => return,
         }
         self.update_mode_controls();
@@ -1326,17 +1198,18 @@ impl AppState {
             EnableWindow(self.cps_edit, win_bool(!is_running && !self.is_maximum));
             EnableWindow(self.left_radio, win_bool(!is_running));
             EnableWindow(self.right_radio, win_bool(!is_running));
+            EnableWindow(self.middle_radio, win_bool(!is_running));
         }
         self.repaint();
     }
 
-    fn update_idle_status(&self) {
+    fn update_idle_status(&mut self) {
         let status = if self.hotkey_registered {
             "● ГОТОВ · F6"
         } else {
             "● ГОТОВ · КНОПКА"
         };
-        self.set_status(status);
+        self.set_status(status, COLOR_MUTED);
     }
 
     fn toggle_recording(&mut self) {
@@ -1345,7 +1218,7 @@ impl AppState {
             return;
         }
         if self.macro_playback.is_some() {
-            self.set_status("● ВОСПРОИЗВЕДЕНИЕ МАКРОСА");
+            self.set_status("● ВОСПРОИЗВЕДЕНИЕ МАКРОСА", COLOR_ACCENT);
             return;
         }
         if self.worker.is_some() {
@@ -1388,7 +1261,7 @@ impl AppState {
         self.mouse_hook = mouse_hook;
         self.keyboard_hook = keyboard_hook;
         self.recording = true;
-        self.set_status("● ЗАПИСЬ…");
+        self.set_status("● ЗАПИСЬ…", COLOR_RED);
         self.update_macro_controls();
     }
 
@@ -1413,31 +1286,40 @@ impl AppState {
             std::mem::take(&mut context.events)
         };
         if events.is_empty() {
-            self.set_status("● ЗАПИСЬ · ПУСТО");
+            self.set_status("● ЗАПИСЬ · ПУСТО", COLOR_MUTED);
             self.update_macro_controls();
             return;
         }
 
         let sequence = MacroSequence::new(events);
         match self.prompt_save_macro() {
-            Some(path) => match write_macro_file(&path, &sequence) {
-                Ok(()) => {
-                    self.macro_sequence = Some(sequence);
-                    self.set_status("● МАКРОС СОХРАНЁН");
+            Some(path) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                match write_macro_file(&path, &sequence) {
+                    Ok(()) => {
+                        self.macro_info = format!("{name} · {} соб.", sequence.len());
+                        self.macro_sequence = Some(sequence);
+                        self.set_status("● МАКРОС СОХРАНЁН", COLOR_GREEN);
+                    }
+                    Err(error) => {
+                        self.macro_info = format!("записан · {} соб.", sequence.len());
+                        self.macro_sequence = Some(sequence);
+                        show_message(
+                            self.window,
+                            &format!("Макрос записан, но не сохранён: {error}."),
+                            MB_OK | MB_ICONWARNING,
+                        );
+                        self.set_status("● МАКРОС · БЕЗ ФАЙЛА", COLOR_AMBER);
+                    }
                 }
-                Err(error) => {
-                    self.macro_sequence = Some(sequence);
-                    show_message(
-                        self.window,
-                        &format!("Макрос записан, но не сохранён: {error}."),
-                        MB_OK | MB_ICONWARNING,
-                    );
-                    self.set_status("● МАКРОС · БЕЗ ФАЙЛА");
-                }
-            },
+            }
             None => {
+                self.macro_info = format!("записан · {} соб.", sequence.len());
                 self.macro_sequence = Some(sequence);
-                self.set_status("● МАКРОС · БЕЗ ФАЙЛА");
+                self.set_status("● МАКРОС · БЕЗ ФАЙЛА", COLOR_AMBER);
             }
         }
         self.update_macro_controls();
@@ -1457,13 +1339,21 @@ impl AppState {
                 return;
             };
             match read_macro_file(&path) {
-                Ok(sequence) if !sequence.is_empty() => self.macro_sequence = Some(sequence),
+                Ok(sequence) if !sequence.is_empty() => {
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.macro_info = format!("{name} · {} соб.", sequence.len());
+                    self.macro_sequence = Some(sequence);
+                }
                 Ok(_) => {
                     show_message(
                         self.window,
                         "В выбранном файле нет событий макроса.",
                         MB_OK | MB_ICONWARNING,
                     );
+                    self.set_status("● ФАЙЛ ПУСТ", COLOR_AMBER);
                     return;
                 }
                 Err(error) => {
@@ -1472,6 +1362,7 @@ impl AppState {
                         &format!("Не удалось прочитать макрос: {error}"),
                         MB_OK | MB_ICONERROR,
                     );
+                    self.set_status("● ОШИБКА ФАЙЛА", COLOR_RED);
                     return;
                 }
             }
@@ -1498,13 +1389,13 @@ impl AppState {
         {
             Ok(worker) => {
                 self.macro_playback = Some(worker);
-                self.set_status("● ВОСПРОИЗВЕДЕНИЕ");
+                self.set_status("● ВОСПРОИЗВЕДЕНИЕ", COLOR_ACCENT);
                 self.update_macro_controls();
                 self.repaint();
             }
             Err(_) => {
                 self.macro_running.store(false, Ordering::Release);
-                self.set_status("● ОШИБКА ПОТОКА");
+                self.set_status("● ОШИБКА ПОТОКА", COLOR_RED);
                 show_message(
                     self.window,
                     "Не удалось запустить поток воспроизведения макроса.",
@@ -1523,7 +1414,7 @@ impl AppState {
             // The worker releases any held button/keys and exits; `refresh`
             // joins it and restores the idle state.
             self.macro_running.store(false, Ordering::Release);
-            self.set_status("● ОСТАНОВЛЕНО");
+            self.set_status("● ОСТАНОВЛЕНО", COLOR_MUTED);
         }
     }
 
@@ -1574,27 +1465,25 @@ impl AppState {
     fn rebuild_fonts(&mut self) {
         unsafe {
             for font in [
-                self.title_font,
+                self.header_font,
                 self.section_font,
-                self.body_font,
                 self.small_font,
                 self.button_font,
                 self.value_font,
+                self.stat_font,
                 self.power_font,
-                self.nav_font,
             ] {
                 DeleteObject(font as HGDIOBJ);
             }
         }
         let dpi = self.dpi;
-        self.title_font = create_ui_font(-30, FW_SEMIBOLD, dpi);
-        self.section_font = create_ui_font(-17, FW_SEMIBOLD, dpi);
-        self.body_font = create_ui_font(-16, FW_NORMAL, dpi);
-        self.small_font = create_ui_font(-14, FW_NORMAL, dpi);
-        self.button_font = create_ui_font(-16, FW_SEMIBOLD, dpi);
-        self.value_font = create_ui_font(-24, FW_SEMIBOLD, dpi);
-        self.power_font = create_ui_font_family(-62, FW_NORMAL, dpi, "Segoe UI Symbol");
-        self.nav_font = create_ui_font_family(-24, FW_NORMAL, dpi, "Segoe UI Symbol");
+        self.header_font = create_ui_font(-22, FW_SEMIBOLD, dpi);
+        self.section_font = create_ui_font(-15, FW_SEMIBOLD, dpi);
+        self.small_font = create_ui_font(-13, FW_NORMAL, dpi);
+        self.button_font = create_ui_font(-15, FW_SEMIBOLD, dpi);
+        self.value_font = create_ui_font(-20, FW_SEMIBOLD, dpi);
+        self.stat_font = create_ui_font(-30, FW_SEMIBOLD, dpi);
+        self.power_font = create_ui_font_family(-56, FW_NORMAL, dpi, "Segoe UI Symbol");
         self.assign_fonts();
     }
 
@@ -1695,12 +1584,20 @@ impl AppState {
         ))))
     }
 
-    fn set_status(&self, text: &str) {
-        set_control_text(self.status_label, text);
+    fn set_status(&mut self, text: &str, color: u32) {
+        self.status_text = text.to_owned();
+        self.status_color = color;
+        let rect = STATUS_PILL;
+        unsafe {
+            InvalidateRect(self.window, &rect, 0);
+        }
     }
 
-    fn set_counter(&self, text: &str) {
-        set_control_text(self.counter_label, text);
+    fn invalidate_stats(&self) {
+        let rect = STATS_PANEL;
+        unsafe {
+            InvalidateRect(self.window, &rect, 0);
+        }
     }
 
     fn repaint(&self) {
@@ -1711,6 +1608,7 @@ impl AppState {
                 self.custom_radio,
                 self.left_radio,
                 self.right_radio,
+                self.middle_radio,
                 self.record_button,
                 self.play_button,
                 self.stop_button,
@@ -1722,111 +1620,256 @@ impl AppState {
         }
     }
 
+    /// Paints the whole redesigned UI: header with status pill, three
+    /// surface cards on the left (speed / mouse button / macro), and the
+    /// power control with stat tiles on the right.
     fn paint(&self) {
         unsafe {
-            let px = |value| scale_value(value, self.dpi);
+            let px = |value: i32| scale_value(value, self.dpi);
             let mut paint: PaintStruct = zeroed();
             let hdc = BeginPaint(self.window, &mut paint);
             let client = Rect {
                 left: 0,
                 top: 0,
-                right: px(980),
-                bottom: px(620),
+                right: px(CLIENT_WIDTH),
+                bottom: px(CLIENT_HEIGHT),
             };
             FillRect(hdc, &client, self.background_brush);
+            SetBkMode(hdc, GDI_TRANSPARENT);
 
-            let left_panel = Rect {
-                left: px(68),
-                top: 0,
-                right: px(500),
-                bottom: px(620),
-            };
-            FillRect(hdc, &left_panel, self.left_brush);
-            let navigation = Rect {
-                left: 0,
-                top: 0,
-                right: px(68),
-                bottom: px(620),
-            };
-            FillRect(hdc, &navigation, self.rail_brush);
-            let divider = Rect {
-                left: px(498),
-                top: 0,
-                right: px(500),
-                bottom: px(620),
-            };
-            FillRect(hdc, &divider, self.card_brush);
-
-            let old_brush = SelectObject(hdc, self.card_brush as HGDIOBJ);
-            let old_pen = SelectObject(hdc, self.border_pen as HGDIOBJ);
-            RoundRect(hdc, px(88), px(118), px(482), px(324), px(16), px(16));
-            RoundRect(hdc, px(88), px(336), px(482), px(446), px(16), px(16));
-            RoundRect(hdc, px(88), px(458), px(482), px(578), px(16), px(16));
-            RoundRect(hdc, px(596), px(26), px(884), px(68), px(12), px(12));
-            SelectObject(hdc, old_pen);
-            SelectObject(hdc, old_brush);
-
-            let edit_brush = SelectObject(hdc, self.option_brush as HGDIOBJ);
-            let edit_pen = SelectObject(hdc, self.border_pen as HGDIOBJ);
-            RoundRect(hdc, px(112), px(258), px(462), px(310), px(10), px(10));
-            SelectObject(hdc, edit_pen);
-            SelectObject(hdc, edit_brush);
-
-            let nav_brush = SelectObject(hdc, self.card_brush as HGDIOBJ);
-            let nav_pen = SelectObject(hdc, self.border_pen as HGDIOBJ);
-            RoundRect(hdc, px(10), px(126), px(58), px(174), px(12), px(12));
-            SelectObject(hdc, nav_pen);
-            SelectObject(hdc, nav_brush);
-            let active_mark = Rect {
-                left: 0,
-                top: px(137),
-                right: px(3),
-                bottom: px(163),
-            };
-            FillRect(hdc, &active_mark, self.accent_brush);
-
+            // Header: app mark, product name, version, status pill.
             if !self.large_icon.is_null() {
                 DrawIconEx(
                     hdc,
-                    px(16),
-                    px(18),
+                    px(24),
+                    px(20),
                     self.large_icon,
-                    px(36),
-                    px(36),
+                    px(32),
+                    px(32),
                     0,
                     null_mut(),
                     0,
                 );
+            } else {
+                let old_brush = SelectObject(hdc, self.accent_brush as HGDIOBJ);
+                let old_pen = SelectObject(hdc, self.accent_pen as HGDIOBJ);
+                RoundRect(hdc, px(24), px(20), px(56), px(52), px(8), px(8));
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_brush);
             }
-            let old_font = SelectObject(hdc, self.nav_font as HGDIOBJ);
-            SetTextColor(hdc, COLOR_CYAN);
-            let power_glyph = wide("⏻");
-            let mut nav_icon_rect = Rect {
-                left: px(10),
-                top: px(126),
-                right: px(58),
-                bottom: px(174),
+
+            // The header font is never restored mid-paint: every later
+            // block selects its own font before drawing.
+            let _ = SelectObject(hdc, self.header_font as HGDIOBJ);
+            SetTextColor(hdc, COLOR_TEXT);
+            let title = wide("AutoClicker");
+            let mut title_rect = Rect {
+                left: px(66),
+                top: px(16),
+                right: px(386),
+                bottom: px(54),
             };
             DrawTextW(
                 hdc,
-                power_glyph.as_ptr(),
+                title.as_ptr(),
                 -1,
-                &mut nav_icon_rect,
+                &mut title_rect,
+                DT_VCENTER | DT_SINGLELINE,
+            );
+
+            // The version string sits right behind the title; measure it
+            // first so it hugs the word instead of a fixed offset.
+            let version = wide(&format!("v{}", env!("CARGO_PKG_VERSION")));
+            let mut measure = Rect {
+                left: 0,
+                top: 0,
+                right: px(200),
+                bottom: px(40),
+            };
+            DrawTextW(
+                hdc,
+                version.as_ptr(),
+                -1,
+                &mut measure,
+                DT_CALCRECT | DT_SINGLELINE,
+            );
+            let version_left = px(66) + (measure.right - measure.left) + px(10);
+            let mut version_rect = Rect {
+                left: version_left,
+                top: px(26),
+                right: version_left + px(160),
+                bottom: px(48),
+            };
+            DrawTextW(
+                hdc,
+                version.as_ptr(),
+                -1,
+                &mut version_rect,
+                DT_LEFT | DT_SINGLELINE,
+            );
+
+            // Status pill: surface capsule with the coloured status string.
+            let old_brush = SelectObject(hdc, self.option_brush as HGDIOBJ);
+            let old_pen = SelectObject(hdc, self.border_pen as HGDIOBJ);
+            let pill = STATUS_PILL;
+            RoundRect(
+                hdc,
+                px(pill.left),
+                px(pill.top),
+                px(pill.right),
+                px(pill.bottom),
+                px(18),
+                px(18),
+            );
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_brush);
+            let old_font = SelectObject(hdc, self.button_font as HGDIOBJ);
+            SetTextColor(hdc, self.status_color);
+            let status = wide(&self.status_text);
+            let mut pill_text = Rect {
+                left: px(pill.left + 10),
+                top: px(pill.top),
+                right: px(pill.right - 10),
+                bottom: px(pill.bottom),
+            };
+            DrawTextW(
+                hdc,
+                status.as_ptr(),
+                -1,
+                &mut pill_text,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
+
+            // Left column cards and their inset containers.
+            let old_pen = SelectObject(hdc, self.border_pen as HGDIOBJ);
+            let old_card = SelectObject(hdc, self.card_brush as HGDIOBJ);
+            RoundRect(hdc, px(24), px(100), px(536), px(286), px(16), px(16));
+            RoundRect(hdc, px(24), px(302), px(536), px(398), px(16), px(16));
+            RoundRect(hdc, px(24), px(414), px(536), px(526), px(16), px(16));
+            SelectObject(hdc, self.option_brush as HGDIOBJ);
+            RoundRect(hdc, px(44), px(142), px(516), px(186), px(12), px(12));
+            RoundRect(hdc, px(44), px(338), px(516), px(378), px(12), px(12));
+            RoundRect(hdc, px(44), px(224), px(516), px(268), px(12), px(12));
+            SelectObject(hdc, old_card);
+            SelectObject(hdc, old_pen);
+
+            // Section captions on the cards.
+            let old_font = SelectObject(hdc, self.section_font as HGDIOBJ);
             SetTextColor(hdc, COLOR_MUTED);
-            let mut info_rect = Rect {
-                left: px(18),
-                top: px(566),
-                right: px(50),
-                bottom: px(598),
+            let mut label = Rect {
+                left: px(44),
+                top: 0,
+                right: px(300),
+                bottom: 0,
             };
-            let info_glyph = wide("ⓘ");
+            for (caption_text, top) in [("СКОРОСТЬ", 112), ("КНОПКА МЫШИ", 312), ("МАКРОС", 426)]
+            {
+                label.top = px(top);
+                label.bottom = px(top + 22);
+                let caption = wide(caption_text);
+                DrawTextW(
+                    hdc,
+                    caption.as_ptr(),
+                    -1,
+                    &mut label,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+
+            // Small painted texts: edit caption, macro info, hotkey hint.
+            let old_font = SelectObject(hdc, self.small_font as HGDIOBJ);
+            SetTextColor(hdc, COLOR_MUTED);
+            let mut small = Rect {
+                left: px(44),
+                top: px(196),
+                right: px(516),
+                bottom: px(216),
+            };
+            let caption = wide("КЛИКОВ В СЕКУНДУ · БЕЗ ЛИМИТА");
             DrawTextW(
                 hdc,
-                info_glyph.as_ptr(),
+                caption.as_ptr(),
                 -1,
-                &mut info_rect,
+                &mut small,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            small.left = px(200);
+            small.right = px(516);
+            let macro_info = wide(&self.macro_info);
+            DrawTextW(
+                hdc,
+                macro_info.as_ptr(),
+                -1,
+                &mut small,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            );
+            small.left = px(560);
+            small.right = px(936);
+            small.top = px(512);
+            small.bottom = px(532);
+            let hint = wide("F6 — старт/стоп кликов · F7 — запись макроса");
+            DrawTextW(
+                hdc,
+                hint.as_ptr(),
+                -1,
+                &mut small,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            // Stat tiles: click counter and live CPS.
+            let old_pen = SelectObject(hdc, self.border_pen as HGDIOBJ);
+            let old_card = SelectObject(hdc, self.card_brush as HGDIOBJ);
+            RoundRect(hdc, px(568), px(412), px(740), px(488), px(12), px(12));
+            RoundRect(hdc, px(756), px(412), px(928), px(488), px(12), px(12));
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_card);
+            let old_font = SelectObject(hdc, self.stat_font as HGDIOBJ);
+            SetTextColor(hdc, COLOR_TEXT);
+            let counter = format_count(self.shown_clicks);
+            let counter = wide(&counter);
+            let mut value = Rect {
+                left: px(568),
+                top: px(416),
+                right: px(740),
+                bottom: px(452),
+            };
+            DrawTextW(
+                hdc,
+                counter.as_ptr(),
+                -1,
+                &mut value,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            value.left = px(756);
+            value.right = px(928);
+            let cps = wide(&self.cps_text);
+            DrawTextW(
+                hdc,
+                cps.as_ptr(),
+                -1,
+                &mut value,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let old_font = SelectObject(hdc, self.small_font as HGDIOBJ);
+            SetTextColor(hdc, COLOR_MUTED);
+            value.top = px(454);
+            value.bottom = px(472);
+            let caption = wide("КЛИКОВ");
+            DrawTextW(
+                hdc,
+                caption.as_ptr(),
+                -1,
+                &mut value,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let caption = wide("CPS");
+            value.left = px(756);
+            value.right = px(928);
+            DrawTextW(
+                hdc,
+                caption.as_ptr(),
+                -1,
+                &mut value,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
             SelectObject(hdc, old_font);
@@ -1834,38 +1877,17 @@ impl AppState {
         }
     }
 
-    fn color_static(&self, hdc: HDC, control: HWND) -> HBRUSH {
-        let control_id = unsafe { GetDlgCtrlID(control) } as u16;
-        if control_id == ID_CPS_EDIT {
-            unsafe {
-                SetBkMode(hdc, GDI_OPAQUE);
-                SetBkColor(hdc, COLOR_CARD);
-                SetTextColor(hdc, COLOR_MUTED);
-            }
-            return self.card_brush;
-        }
-
-        let color = match control_id {
-            ID_HEADING | ID_SPEED_LABEL | ID_MOUSE_LABEL | ID_MACRO_LABEL | ID_TARGET => COLOR_TEXT,
-            ID_STATUS => COLOR_CYAN,
-            _ => COLOR_MUTED,
-        };
-        unsafe {
-            SetBkMode(hdc, GDI_TRANSPARENT);
-            SetTextColor(hdc, color);
-        }
-        self.background_brush
-    }
-
     fn color_edit(&self, hdc: HDC) -> HBRUSH {
         unsafe {
             SetBkMode(hdc, GDI_OPAQUE);
             SetTextColor(hdc, COLOR_TEXT);
-            SetBkColor(hdc, COLOR_CARD);
+            SetBkColor(hdc, COLOR_SURFACE_2);
         }
-        self.card_brush
+        self.option_brush
     }
 
+    /// Owner-drawn buttons: the circular power control and the flat
+    /// rounded buttons of the segmented controls and the macro row.
     fn draw_item(&self, draw_item: *const DrawItemStruct) {
         if draw_item.is_null() {
             return;
@@ -1877,26 +1899,10 @@ impl AppState {
         let px = |value| scale_value(value, self.dpi);
 
         unsafe {
-            let old_font = SelectObject(hdc, self.button_font as HGDIOBJ);
-            SetBkMode(hdc, GDI_TRANSPARENT);
-
             if id == ID_START {
                 let running = self.worker.is_some();
-                let pressed = item.item_state & ODS_SELECTED != 0;
-                let outer_brush = if running {
-                    self.accent_brush
-                } else if pressed {
-                    self.stop_brush
-                } else {
-                    self.option_brush
-                };
-                let outer_pen = if running {
-                    self.accent_pen
-                } else {
-                    self.border_pen
-                };
-                let old_brush = SelectObject(hdc, outer_brush as HGDIOBJ);
-                let old_pen = SelectObject(hdc, outer_pen as HGDIOBJ);
+                let old_brush = SelectObject(hdc, self.card_brush as HGDIOBJ);
+                let old_pen = SelectObject(hdc, self.border_pen as HGDIOBJ);
                 Ellipse(
                     hdc,
                     bounds.left + px(2),
@@ -1905,50 +1911,30 @@ impl AppState {
                     bounds.bottom - px(2),
                 );
 
-                SelectObject(hdc, self.background_brush as HGDIOBJ);
-                SelectObject(hdc, self.border_pen as HGDIOBJ);
-                Ellipse(
-                    hdc,
-                    bounds.left + px(12),
-                    bounds.top + px(12),
-                    bounds.right - px(12),
-                    bounds.bottom - px(12),
-                );
-
-                SelectObject(hdc, self.card_brush as HGDIOBJ);
-                Ellipse(
-                    hdc,
-                    bounds.left + px(26),
-                    bounds.top + px(26),
-                    bounds.right - px(26),
-                    bounds.bottom - px(26),
-                );
-
-                SelectObject(hdc, self.option_brush as HGDIOBJ);
-                let center_pen = if running {
-                    self.accent_pen
-                } else {
-                    self.border_pen
-                };
-                SelectObject(hdc, center_pen as HGDIOBJ);
-                Ellipse(
-                    hdc,
-                    bounds.left + px(44),
-                    bounds.top + px(44),
-                    bounds.right - px(44),
-                    bounds.bottom - px(44),
-                );
+                if running {
+                    let old_ring = SelectObject(hdc, self.accent_pen as HGDIOBJ);
+                    Ellipse(
+                        hdc,
+                        bounds.left + px(14),
+                        bounds.top + px(14),
+                        bounds.right - px(14),
+                        bounds.bottom - px(14),
+                    );
+                    SelectObject(hdc, old_ring);
+                }
 
                 let center_x = (bounds.left + bounds.right) / 2;
                 let center_y = (bounds.top + bounds.bottom) / 2;
-                SelectObject(hdc, self.power_font as HGDIOBJ);
-                SetTextColor(hdc, COLOR_CYAN);
+
+                // Power glyph on top, caption below, mode hint underneath.
+                let old_font = SelectObject(hdc, self.power_font as HGDIOBJ);
+                SetTextColor(hdc, if running { COLOR_ACCENT } else { COLOR_MUTED });
                 let power_glyph = wide("⏻");
                 let mut icon_rect = Rect {
                     left: center_x - px(48),
-                    top: center_y - px(76),
+                    top: center_y - px(84),
                     right: center_x + px(48),
-                    bottom: center_y + px(8),
+                    bottom: center_y - px(4),
                 };
                 DrawTextW(
                     hdc,
@@ -1958,18 +1944,18 @@ impl AppState {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
 
-                SelectObject(hdc, self.button_font as HGDIOBJ);
+                let old_font = SelectObject(hdc, self.button_font as HGDIOBJ);
                 SetTextColor(hdc, COLOR_TEXT);
                 let caption = wide(if running {
                     "ОСТАНОВИТЬ"
                 } else {
-                    "НАЖМИТЕ ДЛЯ СТАРТА"
+                    "СТАРТ"
                 });
                 let mut caption_rect = Rect {
-                    left: bounds.left + px(48),
-                    top: center_y + px(20),
-                    right: bounds.right - px(48),
-                    bottom: center_y + px(46),
+                    left: center_x - px(90),
+                    top: center_y + px(16),
+                    right: center_x + px(90),
+                    bottom: center_y + px(40),
                 };
                 DrawTextW(
                     hdc,
@@ -1979,6 +1965,8 @@ impl AppState {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
 
+                let old_font = SelectObject(hdc, self.small_font as HGDIOBJ);
+                SetTextColor(hdc, COLOR_MUTED);
                 let mode_text = if self.is_maximum {
                     "МАКСИМУМ".to_owned()
                 } else {
@@ -1994,14 +1982,12 @@ impl AppState {
                     };
                     format!("{short_rate} CPS")
                 };
-                SelectObject(hdc, self.small_font as HGDIOBJ);
-                SetTextColor(hdc, COLOR_MUTED);
                 let mode_text = wide(&mode_text);
                 let mut mode_rect = Rect {
-                    left: bounds.left + px(52),
-                    top: center_y + px(48),
-                    right: bounds.right - px(52),
-                    bottom: center_y + px(70),
+                    left: center_x - px(100),
+                    top: center_y + px(44),
+                    right: center_x + px(100),
+                    bottom: center_y + px(64),
                 };
                 DrawTextW(
                     hdc,
@@ -2010,6 +1996,7 @@ impl AppState {
                     &mut mode_rect,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
+                SelectObject(hdc, old_font);
                 SelectObject(hdc, old_pen);
                 SelectObject(hdc, old_brush);
             } else {
@@ -2018,6 +2005,7 @@ impl AppState {
                     ID_CUSTOM => ("Своя частота", !self.is_maximum),
                     ID_LEFT => ("Левая", matches!(self.mouse_button, MouseButton::Left)),
                     ID_RIGHT => ("Правая", matches!(self.mouse_button, MouseButton::Right)),
+                    ID_MIDDLE => ("Средняя", matches!(self.mouse_button, MouseButton::Middle)),
                     ID_RECORD => ("Запись", self.recording),
                     ID_PLAY => ("Играть", false),
                     ID_STOP => ("Стоп", false),
@@ -2026,48 +2014,50 @@ impl AppState {
                 };
                 let disabled = item.item_state & ODS_DISABLED != 0;
                 let pressed = item.item_state & ODS_SELECTED != 0;
+                // Selected chips use the accent fill; while the macro buttons
+                // hold their special states (recording = red, loop = amber)
+                // they keep their colour instead of going accent-filled.
                 let fill = if id == ID_RECORD && self.recording {
-                    self.record_brush
-                } else if pressed {
-                    self.stop_brush
-                } else if selected && disabled {
-                    self.stop_brush
+                    Some(self.record_brush)
+                } else if id == ID_LOOP && self.loop_enabled {
+                    Some(self.amber_brush)
                 } else if selected {
-                    self.accent_brush
+                    Some(self.accent_brush)
+                } else if pressed {
+                    Some(self.stop_brush)
+                } else if disabled {
+                    Some(self.background_brush)
                 } else {
-                    self.option_brush
+                    None
                 };
-                let pen = if selected {
-                    self.accent_pen
+                if let Some(brush) = fill {
+                    let old_brush = SelectObject(hdc, brush as HGDIOBJ);
+                    RoundRect(
+                        hdc,
+                        bounds.left,
+                        bounds.top,
+                        bounds.right,
+                        bounds.bottom,
+                        px(10),
+                        px(10),
+                    );
+                    SelectObject(hdc, old_brush);
+                }
+                let old_font = SelectObject(hdc, self.button_font as HGDIOBJ);
+                SetBkMode(hdc, GDI_TRANSPARENT);
+                // Coloured fills keep light text; the accent fill is the only
+                // one dark enough to need dark text for contrast.
+                let text_color = if fill == Some(self.accent_brush) {
+                    COLOR_BACKGROUND
                 } else {
-                    self.border_pen
+                    COLOR_TEXT
                 };
-                let old_brush = SelectObject(hdc, fill as HGDIOBJ);
-                let old_pen = SelectObject(hdc, pen as HGDIOBJ);
-                RoundRect(
-                    hdc,
-                    bounds.left + px(1),
-                    bounds.top + px(1),
-                    bounds.right - px(1),
-                    bounds.bottom - px(1),
-                    px(12),
-                    px(12),
-                );
-                SetTextColor(
-                    hdc,
-                    if selected && !disabled {
-                        COLOR_BACKGROUND
-                    } else if disabled {
-                        COLOR_MUTED
-                    } else {
-                        COLOR_TEXT
-                    },
-                );
+                SetTextColor(hdc, text_color);
                 let caption = wide(caption);
                 let mut text_rect = Rect {
-                    left: bounds.left + px(8),
+                    left: bounds.left + px(6),
                     top: bounds.top,
-                    right: bounds.right - px(8),
+                    right: bounds.right - px(6),
                     bottom: bounds.bottom,
                 };
                 DrawTextW(
@@ -2077,8 +2067,7 @@ impl AppState {
                     &mut text_rect,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
-                SelectObject(hdc, old_pen);
-                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_font);
             }
 
             if item.item_state & ODS_FOCUS != 0 {
@@ -2089,7 +2078,6 @@ impl AppState {
                 focus_rect.bottom -= px(4);
                 DrawFocusRect(hdc, &focus_rect);
             }
-            SelectObject(hdc, old_font);
         }
     }
 
@@ -2195,23 +2183,21 @@ impl Drop for AppState {
             }
             for object in [
                 self.background_brush as HGDIOBJ,
-                self.left_brush as HGDIOBJ,
-                self.rail_brush as HGDIOBJ,
                 self.card_brush as HGDIOBJ,
                 self.option_brush as HGDIOBJ,
                 self.accent_brush as HGDIOBJ,
                 self.stop_brush as HGDIOBJ,
                 self.record_brush as HGDIOBJ,
+                self.amber_brush as HGDIOBJ,
                 self.border_pen as HGDIOBJ,
                 self.accent_pen as HGDIOBJ,
-                self.title_font as HGDIOBJ,
+                self.header_font as HGDIOBJ,
                 self.section_font as HGDIOBJ,
-                self.body_font as HGDIOBJ,
                 self.small_font as HGDIOBJ,
                 self.button_font as HGDIOBJ,
                 self.value_font as HGDIOBJ,
+                self.stat_font as HGDIOBJ,
                 self.power_font as HGDIOBJ,
-                self.nav_font as HGDIOBJ,
             ] {
                 if !object.is_null() {
                     DeleteObject(object);
