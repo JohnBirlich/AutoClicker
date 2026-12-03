@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Nothing yet — the next release will be listed here.
+
+## [0.4.0] - 2026-12-03
+
 ### Added
 
 - Macro recorder and player: `WH_MOUSE_LL`/`WH_KEYBOARD_LL` hooks capture mouse
@@ -75,7 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - First packaged Windows x64 release: fixed-rate and maximum-speed clicking
   with a global F6 hotkey.
 
-[Unreleased]: https://github.com/JohnBirlich/AutoClicker/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/JohnBirlich/AutoClicker/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/JohnBirlich/AutoClicker/releases/tag/v0.4.0
 [0.3.0]: https://github.com/JohnBirlich/AutoClicker/releases/tag/v0.3.0
 [0.2.2]: https://github.com/JohnBirlich/AutoClicker/releases/tag/v0.2.2
 [0.2.1]: https://github.com/JohnBirlich/AutoClicker/releases/tag/v0.2.1
