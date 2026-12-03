@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in AutoClicker does not work the way it should
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem! Please fill in the
+        sections below — they help reproduce the issue quickly.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug, including any error messages.
+      placeholder: The app crashes when I click Record...
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps that reproduce the behavior.
+      placeholder: |
+        1. Launch AutoClicker.exe
+        2. Press F7
+        3. Click in another window
+        4. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: AutoClicker version or commit
+      description: The release version (e.g. v0.3.0) or the commit SHA you built from.
+      placeholder: v0.3.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows edition and display scale
+      description: e.g. Windows 11 23H2, 150% scaling, two monitors with different DPI.
+      placeholder: Windows 10 22H2, 100%
+    validations:
+      required: false
+  - type: checkboxes
+    id: context
+    attributes:
+      label: Feature context
+      description: Which parts of the app were involved?
+      options:
+        - label: Plain clicking (F6 / power button)
+        - label: Fixed CPS mode
+        - label: Maximum speed mode
+        - label: Macro recording (F7)
+        - label: Macro playback / looping
+        - label: Multiple monitors or mixed DPI

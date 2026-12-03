@@ -2,19 +2,22 @@
 
 use crate::clicker::{parse_cps, SpeedMode};
 use crate::input::{
-    button_flags, click_events, maximum_click_batch, mouse_input, scale_value, wait_until,
+    absolute_mouse_coords, button_flags, click_events, key_input, maximum_click_batch, mouse_event,
+    mouse_input, scale_value, wait_until, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_WHEEL,
 };
 use crate::input::{Input, MouseButton, BASE_DPI};
+use crate::sequence::{MacroEvent, MacroSequence, MACRO_FILE_DESCRIPTION, MACRO_FILE_EXTENSION};
 use std::ffi::{c_void, OsString};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[allow(clippy::upper_case_acronyms)]
 type HWND = *mut c_void;
@@ -27,6 +30,7 @@ type HFONT = *mut c_void;
 type HDC = *mut c_void;
 type HGDIOBJ = *mut c_void;
 type HMENU = *mut c_void;
+type HHOOK = *mut c_void;
 type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
@@ -34,6 +38,7 @@ type UINT = u32;
 type BOOL = i32;
 
 type WindowProc = unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
+type HookProc = Option<unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT>;
 
 #[repr(C)]
 struct WndClassW {
@@ -50,6 +55,7 @@ struct WndClassW {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Point {
     x: i32,
     y: i32,
@@ -98,9 +104,61 @@ struct PaintStruct {
     reserved: [u8; 32],
 }
 
+/// Mirrors the Win32 `MSLLHOOKSTRUCT` payload of `WH_MOUSE_LL` hooks.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MsLLHookStruct {
+    pt: Point,
+    mouse_data: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+/// Mirrors the Win32 `KBDLLHOOKSTRUCT` payload of `WH_KEYBOARD_LL` hooks.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KbdLLHookStruct {
+    vk_code: u32,
+    scan_code: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+/// Mirrors the Win32 `OPENFILENAMEW` structure used by the legacy file
+/// dialogs. The `struct_size` field guards against layout mismatches.
+#[repr(C)]
+struct OpenFileNameW {
+    struct_size: UINT,
+    owner: HWND,
+    instance: HINSTANCE,
+    filter: *const u16,
+    custom_filter: *const u16,
+    max_custom_filter: UINT,
+    filter_index: UINT,
+    file: *mut u16,
+    max_file: UINT,
+    file_title: *const u16,
+    max_file_title: UINT,
+    initial_dir: *const u16,
+    title: *const u16,
+    flags: UINT,
+    file_offset: u16,
+    file_extension: u16,
+    default_extension: *const u16,
+    cust_data: LPARAM,
+    hook_proc: *const c_void,
+    template_name: *const u16,
+    reserved: *mut c_void,
+    reserved2: UINT,
+    flags_ex: UINT,
+}
+
 #[link(name = "user32")]
 extern "system" {
-    fn SetProcessDPIAware() -> BOOL;
+    fn SetProcessDpiAwarenessContext(context: *mut c_void) -> BOOL;
+    fn GetDpiForWindow(window: HWND) -> u32;
     fn GetDC(window: HWND) -> HDC;
     fn ReleaseDC(window: HWND, dc: HDC) -> i32;
     fn RegisterClassW(class: *const WndClassW) -> u16;
@@ -138,6 +196,7 @@ extern "system" {
     fn SetWindowTextW(hwnd: HWND, text: *const u16) -> BOOL;
     fn GetWindowTextW(hwnd: HWND, text: *mut u16, max_count: i32) -> i32;
     fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL;
+    fn MoveWindow(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, repaint: BOOL) -> BOOL;
     fn SendMessageW(hwnd: HWND, message: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
     fn LoadCursorW(instance: HINSTANCE, cursor_name: *const u16) -> HCURSOR;
     fn LoadIconW(instance: HINSTANCE, icon_name: *const u16) -> HICON;
@@ -145,6 +204,14 @@ extern "system" {
     fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
     fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, flags: UINT) -> i32;
     fn AdjustWindowRect(rect: *mut Rect, style: u32, menu: BOOL) -> BOOL;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn WindowFromPoint(point: Point) -> HWND;
+    fn GetAncestor(window: HWND, flags: UINT) -> HWND;
+    fn GetForegroundWindow() -> HWND;
+    fn SetWindowsHookExW(hook_id: i32, proc: HookProc, module: HINSTANCE, thread_id: UINT)
+        -> HHOOK;
+    fn UnhookWindowsHookEx(hook: HHOOK) -> BOOL;
+    fn CallNextHookEx(hook: HHOOK, code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
     fn LoadImageW(
         instance: HINSTANCE,
         name: *const u16,
@@ -186,6 +253,18 @@ extern "system" {
     fn GetModuleFileNameW(module: HINSTANCE, file_name: *mut u16, size: UINT) -> UINT;
     fn GetCurrentThread() -> *mut c_void;
     fn SetThreadPriority(thread: *mut c_void, priority: i32) -> BOOL;
+    fn CreateMutexW(
+        attributes: *const c_void,
+        initially_owned: BOOL,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn GetLastError() -> u32;
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(params: *mut OpenFileNameW) -> BOOL;
+    fn GetSaveFileNameW(params: *mut OpenFileNameW) -> BOOL;
 }
 
 #[link(name = "winmm")]
@@ -266,6 +345,19 @@ const WM_NCDESTROY: UINT = 0x0082;
 const WM_TIMER: UINT = 0x0113;
 const WM_COMMAND: UINT = 0x0111;
 const WM_HOTKEY: UINT = 0x0312;
+const WM_DPICHANGED: UINT = 0x02E0;
+const WM_KEYDOWN: UINT = 0x0100;
+const WM_KEYUP: UINT = 0x0101;
+const WM_SYSKEYDOWN: UINT = 0x0104;
+const WM_SYSKEYUP: UINT = 0x0105;
+const WM_MOUSEMOVE: UINT = 0x0200;
+const WM_LBUTTONDOWN: UINT = 0x0201;
+const WM_LBUTTONUP: UINT = 0x0202;
+const WM_RBUTTONDOWN: UINT = 0x0204;
+const WM_RBUTTONUP: UINT = 0x0205;
+const WM_MBUTTONDOWN: UINT = 0x0207;
+const WM_MBUTTONUP: UINT = 0x0208;
+const WM_MOUSEWHEEL: UINT = 0x020A;
 const BN_CLICKED: u16 = 0;
 const GWLP_USERDATA: i32 = -21;
 const ICON_SMALL: usize = 0;
@@ -275,6 +367,24 @@ const MB_ICONERROR: UINT = 0x0000_0010;
 const MB_ICONWARNING: UINT = 0x0000_0030;
 const MOD_NOREPEAT: UINT = 0x4000;
 const VK_F6: UINT = 0x75;
+const VK_F7: UINT = 0x76;
+const WH_MOUSE_LL: i32 = 14;
+const WH_KEYBOARD_LL: i32 = 13;
+const HC_ACTION: i32 = 0;
+const LLKHF_INJECTED: u32 = 0x0010;
+const LLKHF_LOWER_IL_INJECTED: u32 = 0x0002;
+const LLKHF_EXTENDED: u32 = 0x0001;
+const LLMHF_INJECTED: u32 = 0x0000_0001;
+const GA_ROOT: UINT = 2;
+const SM_XVIRTUALSCREEN: i32 = 76;
+const SM_YVIRTUALSCREEN: i32 = 77;
+const SM_CXVIRTUALSCREEN: i32 = 78;
+const SM_CYVIRTUALSCREEN: i32 = 79;
+const OFN_OVERWRITEPROMPT: UINT = 0x0000_0002;
+const OFN_EXPLORER: UINT = 0x0008_0000;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 from winuser.h.
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: *mut c_void = -4isize as *mut c_void;
 const IMAGE_ICON: UINT = 1;
 const LR_LOADFROMFILE: UINT = 0x0010;
 const ODS_SELECTED: u32 = 0x0001;
@@ -308,14 +418,20 @@ const COLOR_CYAN: u32 = rgb(34, 211, 238);
 const COLOR_CYAN_DARK: u32 = rgb(8, 119, 145);
 const COLOR_TEXT: u32 = rgb(240, 244, 248);
 const COLOR_MUTED: u32 = rgb(148, 159, 177);
+const COLOR_RED: u32 = rgb(248, 113, 113);
 
 const HOTKEY_ID: i32 = 1;
+const HOTKEY_RECORD_ID: i32 = 2;
 const TIMER_ID: usize = 1;
 const ID_MAXIMUM: u16 = 1001;
 const ID_CUSTOM: u16 = 1002;
 const ID_LEFT: u16 = 1003;
 const ID_RIGHT: u16 = 1004;
 const ID_START: u16 = 1005;
+const ID_RECORD: u16 = 1006;
+const ID_PLAY: u16 = 1007;
+const ID_STOP: u16 = 1008;
+const ID_LOOP: u16 = 1009;
 const ID_HEADING: u16 = 1101;
 const ID_SUBTITLE: u16 = 1102;
 const ID_SPEED_LABEL: u16 = 1103;
@@ -327,6 +443,7 @@ const ID_COUNTER: u16 = 1108;
 const ID_CPS_EDIT: u16 = 1110;
 const ID_TARGET: u16 = 1111;
 const ID_HINT: u16 = 1112;
+const ID_MACRO_LABEL: u16 = 1113;
 const THREAD_PRIORITY_NORMAL: i32 = 0;
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 const CPS_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
@@ -334,14 +451,31 @@ const CPS_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
 struct AppState {
     window: HWND,
     dpi: u32,
+    heading_label: HWND,
+    subtitle_label: HWND,
+    speed_label: HWND,
     maximum_radio: HWND,
     custom_radio: HWND,
+    cps_label: HWND,
+    cps_range_label: HWND,
     cps_edit: HWND,
+    mouse_label: HWND,
     left_radio: HWND,
     right_radio: HWND,
+    macro_label: HWND,
+    record_button: HWND,
+    play_button: HWND,
+    stop_button: HWND,
+    loop_button: HWND,
     start_button: HWND,
+    target_label: HWND,
     status_label: HWND,
     counter_label: HWND,
+    hint_label: HWND,
+    /// Base (unscaled) client rectangles of every child control, used to
+    /// re-lay the UI out when the window moves to a monitor with a
+    /// different DPI.
+    layout: Vec<(HWND, i32, i32, i32, i32)>,
     running: Arc<AtomicBool>,
     click_count: Arc<AtomicU64>,
     worker_failed: Arc<AtomicBool>,
@@ -349,10 +483,20 @@ struct AppState {
     last_sample_at: Instant,
     shown_clicks: u64,
     worker: Option<JoinHandle<()>>,
+    recording: bool,
+    mouse_hook: HHOOK,
+    keyboard_hook: HHOOK,
+    macro_sequence: Option<MacroSequence>,
+    macro_playback: Option<JoinHandle<()>>,
+    macro_running: Arc<AtomicBool>,
+    loop_flag: Arc<AtomicBool>,
+    loop_enabled: bool,
     hotkey_registered: bool,
+    record_hotkey_registered: bool,
     timer_registered: bool,
     is_maximum: bool,
     mouse_button: MouseButton,
+    record_brush: HBRUSH,
     background_brush: HBRUSH,
     left_brush: HBRUSH,
     rail_brush: HBRUSH,
@@ -375,8 +519,16 @@ struct AppState {
 }
 
 pub fn run() {
+    install_panic_hook();
+    if !acquire_single_instance() {
+        return;
+    }
     unsafe {
-        SetProcessDPIAware();
+        // Per-monitor v2 DPI awareness keeps the UI crisp on mixed-DPI
+        // setups; the legacy SetProcessDPIAware (system DPI) call it
+        // replaces cannot adapt when the window moves between monitors.
+        // WM_DPICHANGED re-lays out controls and fonts when that happens.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // The default Windows timer interrupt (~15.6 ms) makes short sleeps
         // overshoot badly, which would throttle fixed-rate modes far below the
         // requested CPS. Raising the timer resolution to 1 ms keeps the
@@ -509,7 +661,15 @@ unsafe extern "system" fn window_proc(
                     );
                 }
             }
-            let state = Box::new(AppState::new(window, instance, system_dpi()));
+            // Under per-monitor v2 awareness the window is created with the
+            // DPI of the monitor it lands on; GetDpiForWindow reports it.
+            let window_dpi = unsafe { GetDpiForWindow(window) };
+            let dpi = if window_dpi > 0 {
+                window_dpi
+            } else {
+                system_dpi()
+            };
+            let state = Box::new(AppState::new(window, instance, dpi));
             let state_ptr = Box::into_raw(state);
             unsafe {
                 SetWindowLongPtrW(window, GWLP_USERDATA, state_ptr as isize);
@@ -528,6 +688,10 @@ unsafe extern "system" fn window_proc(
                         ID_MAXIMUM | ID_CUSTOM | ID_LEFT | ID_RIGHT => {
                             state.select_option(command_id);
                         }
+                        ID_RECORD => state.toggle_recording(),
+                        ID_PLAY => state.start_playback(),
+                        ID_STOP => state.stop_macro(),
+                        ID_LOOP => state.toggle_loop(),
                         _ => {}
                     }
                 }
@@ -568,13 +732,27 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_HOTKEY => {
-            if w_param == HOTKEY_ID as usize {
-                let state_ptr = unsafe { app_state_ptr(window) };
-                if !state_ptr.is_null() {
-                    unsafe { &mut *state_ptr }.toggle_clicking();
+            let state_ptr = unsafe { app_state_ptr(window) };
+            if !state_ptr.is_null() {
+                match w_param {
+                    id if id == HOTKEY_ID as usize => {
+                        unsafe { &mut *state_ptr }.toggle_clicking();
+                    }
+                    id if id == HOTKEY_RECORD_ID as usize => {
+                        unsafe { &mut *state_ptr }.toggle_recording();
+                    }
+                    _ => {}
                 }
             }
             0
+        }
+        WM_DPICHANGED => {
+            let state_ptr = unsafe { app_state_ptr(window) };
+            if !state_ptr.is_null() {
+                let new_dpi = (w_param & 0xFFFF) as u32;
+                unsafe { &mut *state_ptr }.apply_dpi_change(new_dpi, l_param as *const Rect);
+            }
+            unsafe { DefWindowProcW(window, message, w_param, l_param) }
         }
         WM_TIMER => {
             if w_param == TIMER_ID {
@@ -618,231 +796,6 @@ extern "system" {
 
 impl AppState {
     fn new(window: HWND, instance: HINSTANCE, dpi: u32) -> Self {
-        let heading = create_control(
-            window,
-            instance,
-            dpi,
-            "STATIC",
-            "Управление",
-            WS_CHILD | WS_VISIBLE,
-            0,
-            ID_HEADING,
-            104,
-            34,
-            360,
-            44,
-        );
-        let subtitle = create_control(
-            window,
-            instance,
-            dpi,
-            "STATIC",
-            "Автокликер · быстрый ввод",
-            WS_CHILD | WS_VISIBLE,
-            0,
-            ID_SUBTITLE,
-            104,
-            79,
-            360,
-            24,
-        );
-        let speed_label = create_control(
-            window,
-            instance,
-            dpi,
-            "STATIC",
-            "Скорость кликов",
-            WS_CHILD | WS_VISIBLE,
-            0,
-            ID_SPEED_LABEL,
-            112,
-            136,
-            300,
-            24,
-        );
-        let maximum_radio = create_control(
-            window,
-            instance,
-            dpi,
-            "BUTTON",
-            "Максимум",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW,
-            0,
-            ID_MAXIMUM,
-            112,
-            170,
-            166,
-            42,
-        );
-        let custom_radio = create_control(
-            window,
-            instance,
-            dpi,
-            "BUTTON",
-            "Своя частота",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            0,
-            ID_CUSTOM,
-            292,
-            170,
-            170,
-            42,
-        );
-        let cps_label = create_control(
-            window,
-            instance,
-            dpi,
-            "STATIC",
-            "Кликов в секунду",
-            WS_CHILD | WS_VISIBLE,
-            0,
-            ID_CPS_LABEL,
-            112,
-            231,
-            160,
-            20,
-        );
-        let cps_range = create_control(
-            window,
-            instance,
-            dpi,
-            "STATIC",
-            "CPS · без лимита",
-            WS_CHILD | WS_VISIBLE | SS_RIGHT,
-            0,
-            ID_CPS_RANGE,
-            286,
-            231,
-            176,
-            20,
-        );
-        let cps_edit = create_control(
-            window,
-            instance,
-            dpi,
-            "EDIT",
-            "1000",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
-            0,
-            ID_CPS_EDIT,
-            126,
-            264,
-            322,
-            38,
-        );
-        let mouse_label = create_control(
-            window,
-            instance,
-            dpi,
-            "STATIC",
-            "Кнопка мыши",
-            WS_CHILD | WS_VISIBLE,
-            0,
-            ID_MOUSE_LABEL,
-            112,
-            350,
-            300,
-            24,
-        );
-        let left_radio = create_control(
-            window,
-            instance,
-            dpi,
-            "BUTTON",
-            "Левая",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW,
-            0,
-            ID_LEFT,
-            112,
-            385,
-            166,
-            38,
-        );
-        let right_radio = create_control(
-            window,
-            instance,
-            dpi,
-            "BUTTON",
-            "Правая",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            0,
-            ID_RIGHT,
-            292,
-            385,
-            170,
-            38,
-        );
-        let start_button = create_control(
-            window,
-            instance,
-            dpi,
-            "BUTTON",
-            "Питание",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            0,
-            ID_START,
-            600,
-            136,
-            280,
-            280,
-        );
-        let target_label = create_control(
-            window,
-            instance,
-            dpi,
-            "STATIC",
-            "Windows · SendInput     ⌄",
-            WS_CHILD | WS_VISIBLE | SS_CENTER,
-            0,
-            ID_TARGET,
-            596,
-            26,
-            288,
-            42,
-        );
-        let status_label = create_control(
-            window,
-            instance,
-            dpi,
-            "STATIC",
-            "● ГОТОВ · F6",
-            WS_CHILD | WS_VISIBLE | SS_CENTER,
-            0,
-            ID_STATUS,
-            596,
-            444,
-            288,
-            24,
-        );
-        let counter_label = create_control(
-            window,
-            instance,
-            dpi,
-            "STATIC",
-            "Кликов: 0",
-            WS_CHILD | WS_VISIBLE | SS_CENTER,
-            0,
-            ID_COUNTER,
-            596,
-            474,
-            288,
-            22,
-        );
-        let hint = create_control(
-            window,
-            instance,
-            dpi,
-            "STATIC",
-            "F6 — запуск / остановка",
-            WS_CHILD | WS_VISIBLE | SS_CENTER,
-            0,
-            ID_HINT,
-            596,
-            526,
-            288,
-            22,
-        );
-
         let title_font = create_ui_font(-30, FW_SEMIBOLD, dpi);
         let section_font = create_ui_font(-17, FW_SEMIBOLD, dpi);
         let body_font = create_ui_font(-16, FW_NORMAL, dpi);
@@ -851,30 +804,32 @@ impl AppState {
         let value_font = create_ui_font(-24, FW_SEMIBOLD, dpi);
         let power_font = create_ui_font_family(-62, FW_NORMAL, dpi, "Segoe UI Symbol");
         let nav_font = create_ui_font_family(-24, FW_NORMAL, dpi, "Segoe UI Symbol");
-        unsafe {
-            SendMessageW(cps_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
-            SendMessageW(heading, WM_SETFONT, title_font as usize, 1);
-            SendMessageW(subtitle, WM_SETFONT, body_font as usize, 1);
-            SendMessageW(speed_label, WM_SETFONT, section_font as usize, 1);
-            SendMessageW(mouse_label, WM_SETFONT, section_font as usize, 1);
-            for control in [cps_label, cps_range, status_label, counter_label, hint] {
-                SendMessageW(control, WM_SETFONT, small_font as usize, 1);
-            }
-            SendMessageW(cps_edit, WM_SETFONT, value_font as usize, 1);
-            SendMessageW(target_label, WM_SETFONT, body_font as usize, 1);
-        }
 
         let mut state = Self {
             window,
             dpi,
-            maximum_radio,
-            custom_radio,
-            cps_edit,
-            left_radio,
-            right_radio,
-            start_button,
-            status_label,
-            counter_label,
+            heading_label: null_mut(),
+            subtitle_label: null_mut(),
+            speed_label: null_mut(),
+            maximum_radio: null_mut(),
+            custom_radio: null_mut(),
+            cps_label: null_mut(),
+            cps_range_label: null_mut(),
+            cps_edit: null_mut(),
+            mouse_label: null_mut(),
+            left_radio: null_mut(),
+            right_radio: null_mut(),
+            macro_label: null_mut(),
+            record_button: null_mut(),
+            play_button: null_mut(),
+            stop_button: null_mut(),
+            loop_button: null_mut(),
+            start_button: null_mut(),
+            target_label: null_mut(),
+            status_label: null_mut(),
+            counter_label: null_mut(),
+            hint_label: null_mut(),
+            layout: Vec::new(),
             running: Arc::new(AtomicBool::new(false)),
             click_count: Arc::new(AtomicU64::new(0)),
             worker_failed: Arc::new(AtomicBool::new(false)),
@@ -882,10 +837,20 @@ impl AppState {
             last_sample_at: Instant::now(),
             shown_clicks: 0,
             worker: None,
+            recording: false,
+            mouse_hook: null_mut(),
+            keyboard_hook: null_mut(),
+            macro_sequence: None,
+            macro_playback: None,
+            macro_running: Arc::new(AtomicBool::new(false)),
+            loop_flag: Arc::new(AtomicBool::new(false)),
+            loop_enabled: false,
             hotkey_registered: false,
+            record_hotkey_registered: false,
             timer_registered: false,
             is_maximum: true,
             mouse_button: MouseButton::Left,
+            record_brush: unsafe { CreateSolidBrush(COLOR_RED) },
             background_brush: unsafe { CreateSolidBrush(COLOR_BACKGROUND) },
             left_brush: unsafe { CreateSolidBrush(COLOR_LEFT_PANEL) },
             rail_brush: unsafe { CreateSolidBrush(COLOR_RAIL) },
@@ -907,17 +872,315 @@ impl AppState {
             small_icon: null_mut(),
         };
 
+        state.create_controls(instance);
+        state.assign_fonts();
         state.load_application_icon();
         state.hotkey_registered =
             unsafe { RegisterHotKey(window, HOTKEY_ID, MOD_NOREPEAT, VK_F6) != 0 };
+        state.record_hotkey_registered =
+            unsafe { RegisterHotKey(window, HOTKEY_RECORD_ID, MOD_NOREPEAT, VK_F7) != 0 };
         state.timer_registered = unsafe { SetTimer(window, TIMER_ID, 100, None) != 0 };
         state.update_mode_controls();
         state.update_idle_status();
+        state.update_macro_controls();
         state.repaint();
         state
     }
 
+    fn create_controls(&mut self, instance: HINSTANCE) {
+        self.heading_label = self.add_control(
+            instance,
+            "STATIC",
+            "Управление",
+            WS_CHILD | WS_VISIBLE,
+            ID_HEADING,
+            104,
+            34,
+            360,
+            44,
+        );
+        self.subtitle_label = self.add_control(
+            instance,
+            "STATIC",
+            "Автокликер · быстрый ввод",
+            WS_CHILD | WS_VISIBLE,
+            ID_SUBTITLE,
+            104,
+            79,
+            360,
+            24,
+        );
+        self.speed_label = self.add_control(
+            instance,
+            "STATIC",
+            "Скорость кликов",
+            WS_CHILD | WS_VISIBLE,
+            ID_SPEED_LABEL,
+            112,
+            136,
+            300,
+            24,
+        );
+        self.maximum_radio = self.add_control(
+            instance,
+            "BUTTON",
+            "Максимум",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW,
+            ID_MAXIMUM,
+            112,
+            170,
+            166,
+            42,
+        );
+        self.custom_radio = self.add_control(
+            instance,
+            "BUTTON",
+            "Своя частота",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            ID_CUSTOM,
+            292,
+            170,
+            170,
+            42,
+        );
+        self.cps_label = self.add_control(
+            instance,
+            "STATIC",
+            "Кликов в секунду",
+            WS_CHILD | WS_VISIBLE,
+            ID_CPS_LABEL,
+            112,
+            231,
+            160,
+            20,
+        );
+        self.cps_range_label = self.add_control(
+            instance,
+            "STATIC",
+            "CPS · без лимита",
+            WS_CHILD | WS_VISIBLE | SS_RIGHT,
+            ID_CPS_RANGE,
+            286,
+            231,
+            176,
+            20,
+        );
+        self.cps_edit = self.add_control(
+            instance,
+            "EDIT",
+            "1000",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+            ID_CPS_EDIT,
+            126,
+            264,
+            322,
+            38,
+        );
+        self.mouse_label = self.add_control(
+            instance,
+            "STATIC",
+            "Кнопка мыши",
+            WS_CHILD | WS_VISIBLE,
+            ID_MOUSE_LABEL,
+            112,
+            350,
+            300,
+            24,
+        );
+        self.left_radio = self.add_control(
+            instance,
+            "BUTTON",
+            "Левая",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW,
+            ID_LEFT,
+            112,
+            385,
+            166,
+            38,
+        );
+        self.right_radio = self.add_control(
+            instance,
+            "BUTTON",
+            "Правая",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            ID_RIGHT,
+            292,
+            385,
+            170,
+            38,
+        );
+        self.macro_label = self.add_control(
+            instance,
+            "STATIC",
+            "Макрос",
+            WS_CHILD | WS_VISIBLE,
+            ID_MACRO_LABEL,
+            112,
+            470,
+            200,
+            24,
+        );
+        self.record_button = self.add_control(
+            instance,
+            "BUTTON",
+            "Запись",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_OWNERDRAW,
+            ID_RECORD,
+            104,
+            502,
+            84,
+            44,
+        );
+        self.play_button = self.add_control(
+            instance,
+            "BUTTON",
+            "Играть",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            ID_PLAY,
+            196,
+            502,
+            84,
+            44,
+        );
+        self.stop_button = self.add_control(
+            instance,
+            "BUTTON",
+            "Стоп",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            ID_STOP,
+            288,
+            502,
+            84,
+            44,
+        );
+        self.loop_button = self.add_control(
+            instance,
+            "BUTTON",
+            "Цикл",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            ID_LOOP,
+            380,
+            502,
+            84,
+            44,
+        );
+        self.start_button = self.add_control(
+            instance,
+            "BUTTON",
+            "Питание",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            ID_START,
+            600,
+            136,
+            280,
+            280,
+        );
+        self.target_label = self.add_control(
+            instance,
+            "STATIC",
+            "Windows · SendInput     ⌄",
+            WS_CHILD | WS_VISIBLE | SS_CENTER,
+            ID_TARGET,
+            596,
+            26,
+            288,
+            42,
+        );
+        self.status_label = self.add_control(
+            instance,
+            "STATIC",
+            "● ГОТОВ · F6",
+            WS_CHILD | WS_VISIBLE | SS_CENTER,
+            ID_STATUS,
+            596,
+            444,
+            288,
+            24,
+        );
+        self.counter_label = self.add_control(
+            instance,
+            "STATIC",
+            "Кликов: 0",
+            WS_CHILD | WS_VISIBLE | SS_CENTER,
+            ID_COUNTER,
+            596,
+            474,
+            288,
+            22,
+        );
+        self.hint_label = self.add_control(
+            instance,
+            "STATIC",
+            "F6 — клики · F7 — запись",
+            WS_CHILD | WS_VISIBLE | SS_CENTER,
+            ID_HINT,
+            596,
+            526,
+            288,
+            22,
+        );
+    }
+
+    fn add_control(
+        &mut self,
+        instance: HINSTANCE,
+        class_name: &str,
+        text: &str,
+        style: u32,
+        id: u16,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> HWND {
+        let hwnd = create_control(
+            self.window,
+            instance,
+            self.dpi,
+            class_name,
+            text,
+            style,
+            0,
+            id,
+            x,
+            y,
+            width,
+            height,
+        );
+        self.layout.push((hwnd, x, y, width, height));
+        hwnd
+    }
+
+    fn assign_fonts(&self) {
+        unsafe {
+            SendMessageW(self.cps_edit, EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
+            SendMessageW(self.heading_label, WM_SETFONT, self.title_font as usize, 1);
+            SendMessageW(self.subtitle_label, WM_SETFONT, self.body_font as usize, 1);
+            SendMessageW(self.speed_label, WM_SETFONT, self.section_font as usize, 1);
+            SendMessageW(self.mouse_label, WM_SETFONT, self.section_font as usize, 1);
+            SendMessageW(self.macro_label, WM_SETFONT, self.section_font as usize, 1);
+            for control in [
+                self.cps_label,
+                self.cps_range_label,
+                self.status_label,
+                self.counter_label,
+                self.hint_label,
+            ] {
+                SendMessageW(control, WM_SETFONT, self.small_font as usize, 1);
+            }
+            SendMessageW(self.cps_edit, WM_SETFONT, self.value_font as usize, 1);
+            SendMessageW(self.target_label, WM_SETFONT, self.body_font as usize, 1);
+        }
+    }
     fn toggle_clicking(&mut self) {
+        if self.recording {
+            self.set_status("● ЗАПИСЬ МАКРОСА");
+            return;
+        }
+        if self.macro_playback.is_some() {
+            self.set_status("● ВОСПРОИЗВЕДЕНИЕ МАКРОСА");
+            return;
+        }
         if self.worker.is_some() {
             self.finish_worker(false);
             return;
@@ -1011,6 +1274,15 @@ impl AppState {
         if self.worker.is_some() && !self.running.load(Ordering::Acquire) {
             self.finish_worker(false);
         }
+
+        if self.macro_playback.is_some() && !self.macro_running.load(Ordering::Acquire) {
+            if let Some(worker) = self.macro_playback.take() {
+                let _ = worker.join();
+            }
+            self.update_macro_controls();
+            self.update_idle_status();
+            self.repaint();
+        }
     }
 
     fn update_mode_controls(&self) {
@@ -1026,7 +1298,7 @@ impl AppState {
     }
 
     fn select_option(&mut self, command_id: u16) {
-        if self.worker.is_some() {
+        if self.worker.is_some() || self.recording || self.macro_playback.is_some() {
             return;
         }
         match command_id {
@@ -1067,6 +1339,362 @@ impl AppState {
         self.set_status(status);
     }
 
+    fn toggle_recording(&mut self) {
+        if self.recording {
+            self.finalize_recording();
+            return;
+        }
+        if self.macro_playback.is_some() {
+            self.set_status("● ВОСПРОИЗВЕДЕНИЕ МАКРОСА");
+            return;
+        }
+        if self.worker.is_some() {
+            self.finish_worker(false);
+        }
+
+        {
+            let mut context = lock_record_context();
+            *context = RecordContext {
+                active: true,
+                window: self.window as isize,
+                start_ms: now_millis(),
+                events: Vec::new(),
+                last_pos: None,
+            };
+        }
+        let instance = unsafe { GetModuleHandleW(null()) };
+        let mouse_hook =
+            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), instance, 0) };
+        let keyboard_hook =
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_ll_proc), instance, 0) };
+        if mouse_hook.is_null() || keyboard_hook.is_null() {
+            unsafe {
+                if !mouse_hook.is_null() {
+                    UnhookWindowsHookEx(mouse_hook);
+                }
+                if !keyboard_hook.is_null() {
+                    UnhookWindowsHookEx(keyboard_hook);
+                }
+                lock_record_context().active = false;
+            }
+            show_message(
+                self.window,
+                "Не удалось установить хуки ввода для записи макроса.",
+                MB_OK | MB_ICONERROR,
+            );
+            return;
+        }
+
+        self.mouse_hook = mouse_hook;
+        self.keyboard_hook = keyboard_hook;
+        self.recording = true;
+        self.set_status("● ЗАПИСЬ…");
+        self.update_macro_controls();
+    }
+
+    fn finalize_recording(&mut self) {
+        if !self.recording {
+            return;
+        }
+        self.recording = false;
+        unsafe {
+            if !self.mouse_hook.is_null() {
+                UnhookWindowsHookEx(self.mouse_hook);
+                self.mouse_hook = null_mut();
+            }
+            if !self.keyboard_hook.is_null() {
+                UnhookWindowsHookEx(self.keyboard_hook);
+                self.keyboard_hook = null_mut();
+            }
+        }
+        let events = {
+            let mut context = lock_record_context();
+            context.active = false;
+            std::mem::take(&mut context.events)
+        };
+        if events.is_empty() {
+            self.set_status("● ЗАПИСЬ · ПУСТО");
+            self.update_macro_controls();
+            return;
+        }
+
+        let sequence = MacroSequence::new(events);
+        match self.prompt_save_macro() {
+            Some(path) => match write_macro_file(&path, &sequence) {
+                Ok(()) => {
+                    self.macro_sequence = Some(sequence);
+                    self.set_status("● МАКРОС СОХРАНЁН");
+                }
+                Err(error) => {
+                    self.macro_sequence = Some(sequence);
+                    show_message(
+                        self.window,
+                        &format!("Макрос записан, но не сохранён: {error}."),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                    self.set_status("● МАКРОС · БЕЗ ФАЙЛА");
+                }
+            },
+            None => {
+                self.macro_sequence = Some(sequence);
+                self.set_status("● МАКРОС · БЕЗ ФАЙЛА");
+            }
+        }
+        self.update_macro_controls();
+        self.repaint();
+    }
+
+    fn start_playback(&mut self) {
+        if self.recording || self.macro_playback.is_some() {
+            return;
+        }
+        let has_macro = self
+            .macro_sequence
+            .as_ref()
+            .map_or(false, |sequence| !sequence.is_empty());
+        if !has_macro {
+            let Some(path) = self.prompt_open_macro() else {
+                return;
+            };
+            match read_macro_file(&path) {
+                Ok(sequence) if !sequence.is_empty() => self.macro_sequence = Some(sequence),
+                Ok(_) => {
+                    show_message(
+                        self.window,
+                        "В выбранном файле нет событий макроса.",
+                        MB_OK | MB_ICONWARNING,
+                    );
+                    return;
+                }
+                Err(error) => {
+                    show_message(
+                        self.window,
+                        &format!("Не удалось прочитать макрос: {error}"),
+                        MB_OK | MB_ICONERROR,
+                    );
+                    return;
+                }
+            }
+        }
+        let Some(sequence) = self.macro_sequence.clone() else {
+            return;
+        };
+        if self.worker.is_some() {
+            self.finish_worker(false);
+        }
+
+        self.click_count.store(0, Ordering::Relaxed);
+        self.shown_clicks = 0;
+        self.last_sample_clicks = 0;
+        self.last_sample_at = Instant::now();
+        self.macro_running.store(true, Ordering::Release);
+
+        let running = Arc::clone(&self.macro_running);
+        let loop_flag = Arc::clone(&self.loop_flag);
+        let click_count = Arc::clone(&self.click_count);
+        match thread::Builder::new()
+            .name("autoclicker-macro".to_owned())
+            .spawn(move || macro_worker(sequence, running, loop_flag, click_count))
+        {
+            Ok(worker) => {
+                self.macro_playback = Some(worker);
+                self.set_status("● ВОСПРОИЗВЕДЕНИЕ");
+                self.update_macro_controls();
+                self.repaint();
+            }
+            Err(_) => {
+                self.macro_running.store(false, Ordering::Release);
+                self.set_status("● ОШИБКА ПОТОКА");
+                show_message(
+                    self.window,
+                    "Не удалось запустить поток воспроизведения макроса.",
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+    }
+
+    fn stop_macro(&mut self) {
+        if self.recording {
+            self.finalize_recording();
+            return;
+        }
+        if self.macro_playback.is_some() {
+            // The worker releases any held button/keys and exits; `refresh`
+            // joins it and restores the idle state.
+            self.macro_running.store(false, Ordering::Release);
+            self.set_status("● ОСТАНОВЛЕНО");
+        }
+    }
+
+    fn toggle_loop(&mut self) {
+        if self.recording || self.macro_playback.is_some() {
+            return;
+        }
+        self.loop_enabled = !self.loop_enabled;
+        self.loop_flag.store(self.loop_enabled, Ordering::Release);
+        self.update_macro_controls();
+    }
+
+    fn update_macro_controls(&self) {
+        let is_recording = self.recording;
+        let is_playing = self.macro_playback.is_some();
+        unsafe {
+            EnableWindow(self.record_button, win_bool(!is_playing));
+            EnableWindow(self.play_button, win_bool(!is_recording && !is_playing));
+            EnableWindow(self.stop_button, win_bool(is_recording || is_playing));
+            EnableWindow(self.loop_button, win_bool(!is_recording && !is_playing));
+        }
+        self.repaint();
+    }
+
+    fn apply_dpi_change(&mut self, new_dpi: u32, suggested: *const Rect) {
+        if new_dpi == 0 || new_dpi == self.dpi {
+            return;
+        }
+        self.dpi = new_dpi;
+        self.rebuild_fonts();
+        self.layout_controls();
+        if !suggested.is_null() {
+            let rect = unsafe { *suggested };
+            unsafe {
+                MoveWindow(
+                    self.window,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    1,
+                );
+            }
+        }
+        self.repaint();
+    }
+
+    fn rebuild_fonts(&mut self) {
+        unsafe {
+            for font in [
+                self.title_font,
+                self.section_font,
+                self.body_font,
+                self.small_font,
+                self.button_font,
+                self.value_font,
+                self.power_font,
+                self.nav_font,
+            ] {
+                DeleteObject(font as HGDIOBJ);
+            }
+        }
+        let dpi = self.dpi;
+        self.title_font = create_ui_font(-30, FW_SEMIBOLD, dpi);
+        self.section_font = create_ui_font(-17, FW_SEMIBOLD, dpi);
+        self.body_font = create_ui_font(-16, FW_NORMAL, dpi);
+        self.small_font = create_ui_font(-14, FW_NORMAL, dpi);
+        self.button_font = create_ui_font(-16, FW_SEMIBOLD, dpi);
+        self.value_font = create_ui_font(-24, FW_SEMIBOLD, dpi);
+        self.power_font = create_ui_font_family(-62, FW_NORMAL, dpi, "Segoe UI Symbol");
+        self.nav_font = create_ui_font_family(-24, FW_NORMAL, dpi, "Segoe UI Symbol");
+        self.assign_fonts();
+    }
+
+    fn layout_controls(&self) {
+        let dpi = self.dpi;
+        for &(hwnd, x, y, width, height) in &self.layout {
+            unsafe {
+                MoveWindow(
+                    hwnd,
+                    scale_value(x, dpi),
+                    scale_value(y, dpi),
+                    scale_value(width, dpi),
+                    scale_value(height, dpi),
+                    1,
+                );
+            }
+        }
+    }
+
+    fn prompt_save_macro(&self) -> Option<PathBuf> {
+        let filter = wide(&format!(
+            "{MACRO_FILE_DESCRIPTION}\0*.{MACRO_FILE_EXTENSION}\0Все файлы\0*.*\0\0"
+        ));
+        let title = wide("Сохранить макрос");
+        let default_extension = wide(MACRO_FILE_EXTENSION);
+        let mut file_buffer = vec![0u16; 32_768];
+        let mut params = OpenFileNameW {
+            struct_size: size_of::<OpenFileNameW>() as UINT,
+            owner: self.window,
+            instance: null_mut(),
+            filter: filter.as_ptr(),
+            custom_filter: null(),
+            max_custom_filter: 0,
+            filter_index: 1,
+            file: file_buffer.as_mut_ptr(),
+            max_file: file_buffer.len() as UINT,
+            file_title: null(),
+            max_file_title: 0,
+            initial_dir: null(),
+            title: title.as_ptr(),
+            flags: OFN_OVERWRITEPROMPT | OFN_EXPLORER,
+            file_offset: 0,
+            file_extension: 0,
+            default_extension: default_extension.as_ptr(),
+            cust_data: 0,
+            hook_proc: null(),
+            template_name: null(),
+            reserved: null_mut(),
+            reserved2: 0,
+            flags_ex: 0,
+        };
+        if unsafe { GetSaveFileNameW(&mut params) } == 0 {
+            return None;
+        }
+        let mut path = PathBuf::from(OsString::from_wide(&wide_buffer(&file_buffer)));
+        if path.extension().and_then(|ext| ext.to_str()) != Some(MACRO_FILE_EXTENSION) {
+            path.set_extension(MACRO_FILE_EXTENSION);
+        }
+        Some(path)
+    }
+
+    fn prompt_open_macro(&self) -> Option<PathBuf> {
+        let filter = wide(&format!(
+            "{MACRO_FILE_DESCRIPTION}\0*.{MACRO_FILE_EXTENSION}\0Все файлы\0*.*\0\0"
+        ));
+        let title = wide("Открыть макрос");
+        let mut file_buffer = vec![0u16; 32_768];
+        let mut params = OpenFileNameW {
+            struct_size: size_of::<OpenFileNameW>() as UINT,
+            owner: self.window,
+            instance: null_mut(),
+            filter: filter.as_ptr(),
+            custom_filter: null(),
+            max_custom_filter: 0,
+            filter_index: 1,
+            file: file_buffer.as_mut_ptr(),
+            max_file: file_buffer.len() as UINT,
+            file_title: null(),
+            max_file_title: 0,
+            initial_dir: null(),
+            title: title.as_ptr(),
+            flags: OFN_EXPLORER,
+            file_offset: 0,
+            file_extension: 0,
+            default_extension: null(),
+            cust_data: 0,
+            hook_proc: null(),
+            template_name: null(),
+            reserved: null_mut(),
+            reserved2: 0,
+            flags_ex: 0,
+        };
+        if unsafe { GetOpenFileNameW(&mut params) } == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&wide_buffer(
+            &file_buffer,
+        ))))
+    }
+
     fn set_status(&self, text: &str) {
         set_control_text(self.status_label, text);
     }
@@ -1083,6 +1711,10 @@ impl AppState {
                 self.custom_radio,
                 self.left_radio,
                 self.right_radio,
+                self.record_button,
+                self.play_button,
+                self.stop_button,
+                self.loop_button,
                 self.start_button,
             ] {
                 InvalidateRect(control, null(), 0);
@@ -1129,6 +1761,7 @@ impl AppState {
             let old_pen = SelectObject(hdc, self.border_pen as HGDIOBJ);
             RoundRect(hdc, px(88), px(118), px(482), px(324), px(16), px(16));
             RoundRect(hdc, px(88), px(336), px(482), px(446), px(16), px(16));
+            RoundRect(hdc, px(88), px(458), px(482), px(578), px(16), px(16));
             RoundRect(hdc, px(596), px(26), px(884), px(68), px(12), px(12));
             SelectObject(hdc, old_pen);
             SelectObject(hdc, old_brush);
@@ -1213,7 +1846,7 @@ impl AppState {
         }
 
         let color = match control_id {
-            ID_HEADING | ID_SPEED_LABEL | ID_MOUSE_LABEL | ID_TARGET => COLOR_TEXT,
+            ID_HEADING | ID_SPEED_LABEL | ID_MOUSE_LABEL | ID_MACRO_LABEL | ID_TARGET => COLOR_TEXT,
             ID_STATUS => COLOR_CYAN,
             _ => COLOR_MUTED,
         };
@@ -1385,11 +2018,17 @@ impl AppState {
                     ID_CUSTOM => ("Своя частота", !self.is_maximum),
                     ID_LEFT => ("Левая", matches!(self.mouse_button, MouseButton::Left)),
                     ID_RIGHT => ("Правая", matches!(self.mouse_button, MouseButton::Right)),
+                    ID_RECORD => ("Запись", self.recording),
+                    ID_PLAY => ("Играть", false),
+                    ID_STOP => ("Стоп", false),
+                    ID_LOOP => ("Цикл", self.loop_enabled),
                     _ => ("", false),
                 };
                 let disabled = item.item_state & ODS_DISABLED != 0;
                 let pressed = item.item_state & ODS_SELECTED != 0;
-                let fill = if pressed {
+                let fill = if id == ID_RECORD && self.recording {
+                    self.record_brush
+                } else if pressed {
                     self.stop_brush
                 } else if selected && disabled {
                     self.stop_brush
@@ -1442,7 +2081,7 @@ impl AppState {
                 SelectObject(hdc, old_brush);
             }
 
-            if id != ID_START && item.item_state & ODS_FOCUS != 0 {
+            if item.item_state & ODS_FOCUS != 0 {
                 let mut focus_rect = bounds;
                 focus_rect.left += px(4);
                 focus_rect.top += px(4);
@@ -1504,11 +2143,37 @@ impl AppState {
 
     fn shutdown(&mut self) {
         self.finish_worker(true);
+        if self.recording {
+            self.recording = false;
+            unsafe {
+                if !self.mouse_hook.is_null() {
+                    UnhookWindowsHookEx(self.mouse_hook);
+                    self.mouse_hook = null_mut();
+                }
+                if !self.keyboard_hook.is_null() {
+                    UnhookWindowsHookEx(self.keyboard_hook);
+                    self.keyboard_hook = null_mut();
+                }
+                lock_record_context().active = false;
+            }
+        }
+        if self.macro_playback.is_some() {
+            self.macro_running.store(false, Ordering::Release);
+            if let Some(worker) = self.macro_playback.take() {
+                let _ = worker.join();
+            }
+        }
         if self.hotkey_registered {
             unsafe {
                 UnregisterHotKey(self.window, HOTKEY_ID);
             }
             self.hotkey_registered = false;
+        }
+        if self.record_hotkey_registered {
+            unsafe {
+                UnregisterHotKey(self.window, HOTKEY_RECORD_ID);
+            }
+            self.record_hotkey_registered = false;
         }
         if self.timer_registered {
             unsafe {
@@ -1536,6 +2201,7 @@ impl Drop for AppState {
                 self.option_brush as HGDIOBJ,
                 self.accent_brush as HGDIOBJ,
                 self.stop_brush as HGDIOBJ,
+                self.record_brush as HGDIOBJ,
                 self.border_pen as HGDIOBJ,
                 self.accent_pen as HGDIOBJ,
                 self.title_font as HGDIOBJ,
@@ -1648,6 +2314,340 @@ fn release_if_needed(button: MouseButton, sent_events: u32) {
             SendInput(1, &release, size_of::<Input>() as i32);
         }
     }
+}
+
+/// Replays a recorded macro with its original timings. `loop_flag` makes the
+/// sequence start over when it reaches the end; `running` doubles as the
+/// stop signal. Any mouse button or key still held when playback is
+/// interrupted is released before the worker exits.
+fn macro_worker(
+    sequence: MacroSequence,
+    running: Arc<AtomicBool>,
+    loop_flag: Arc<AtomicBool>,
+    click_count: Arc<AtomicU64>,
+) {
+    let virtual_screen = virtual_screen_rect();
+    let events = sequence.events;
+
+    'loops: loop {
+        let start = Instant::now();
+        let mut held_button: Option<MouseButton> = None;
+        let mut held_keys: Vec<(u16, u16, bool)> = Vec::new();
+        let mut failed = false;
+
+        for event in &events {
+            let deadline = start + Duration::from_millis(event.at_ms());
+            if !wait_until(deadline, &running) || !running.load(Ordering::Acquire) {
+                break;
+            }
+
+            let sent = match event {
+                MacroEvent::Move { x, y, .. } => {
+                    let (nx, ny) = absolute_mouse_coords(
+                        *x,
+                        *y,
+                        virtual_screen.0,
+                        virtual_screen.1,
+                        virtual_screen.2,
+                        virtual_screen.3,
+                    );
+                    let input = mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0);
+                    unsafe { SendInput(1, &input, size_of::<Input>() as i32) }
+                }
+                MacroEvent::MouseDown { button, .. } => {
+                    let (down_flag, _) = button_flags(*button);
+                    let input = mouse_input(down_flag);
+                    let sent = unsafe { SendInput(1, &input, size_of::<Input>() as i32) };
+                    if sent == 1 {
+                        held_button = Some(*button);
+                        click_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    sent
+                }
+                MacroEvent::MouseUp { button, .. } => {
+                    let (_, up_flag) = button_flags(*button);
+                    let input = mouse_input(up_flag);
+                    let sent = unsafe { SendInput(1, &input, size_of::<Input>() as i32) };
+                    if sent == 1 {
+                        held_button = None;
+                    }
+                    sent
+                }
+                MacroEvent::Wheel { delta, .. } => {
+                    // Negative deltas keep their bit pattern; SendInput
+                    // interprets mouseData as a signed wheel delta.
+                    let input = mouse_event(MOUSEEVENTF_WHEEL, 0, 0, *delta as u32);
+                    unsafe { SendInput(1, &input, size_of::<Input>() as i32) }
+                }
+                MacroEvent::KeyDown {
+                    vk, scan, extended, ..
+                } => {
+                    let input = key_input(*vk, *scan, *extended, false);
+                    let sent = unsafe { SendInput(1, &input, size_of::<Input>() as i32) };
+                    if sent == 1 && !held_keys.contains(&(*vk, *scan, *extended)) {
+                        held_keys.push((*vk, *scan, *extended));
+                    }
+                    sent
+                }
+                MacroEvent::KeyUp {
+                    vk, scan, extended, ..
+                } => {
+                    let input = key_input(*vk, *scan, *extended, true);
+                    let sent = unsafe { SendInput(1, &input, size_of::<Input>() as i32) };
+                    if sent == 1 {
+                        held_keys.retain(|held| held != &(*vk, *scan, *extended));
+                    }
+                    sent
+                }
+            };
+            if sent != 1 {
+                failed = true;
+                break;
+            }
+        }
+
+        release_held_macro_inputs(held_button, &held_keys);
+        if failed || !running.load(Ordering::Acquire) {
+            break;
+        }
+        if !loop_flag.load(Ordering::Acquire) {
+            break 'loops;
+        }
+    }
+
+    running.store(false, Ordering::Release);
+}
+
+fn release_held_macro_inputs(button: Option<MouseButton>, keys: &[(u16, u16, bool)]) {
+    if let Some(button) = button {
+        let (_, up_flag) = button_flags(button);
+        let release = mouse_input(up_flag);
+        unsafe {
+            SendInput(1, &release, size_of::<Input>() as i32);
+        }
+    }
+    for &(vk, scan, extended) in keys {
+        let release = key_input(vk, scan, extended, true);
+        unsafe {
+            SendInput(1, &release, size_of::<Input>() as i32);
+        }
+    }
+}
+
+fn virtual_screen_rect() -> (i32, i32, i32, i32) {
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Shared state of an active recording. Low-level hooks run on the UI thread
+/// (the thread that installed them), and so does every reader of this
+/// context, but a `Mutex` keeps the invariant explicit and poison-safe.
+/// The window handle is stored as `isize` because raw pointers are not
+/// `Sync`, which a `static` would require.
+struct RecordContext {
+    active: bool,
+    window: isize,
+    start_ms: u64,
+    events: Vec<MacroEvent>,
+    last_pos: Option<(i32, i32)>,
+}
+
+static RECORD_CONTEXT: Mutex<RecordContext> = Mutex::new(RecordContext {
+    active: false,
+    window: 0,
+    start_ms: 0,
+    events: Vec::new(),
+    last_pos: None,
+});
+
+fn lock_record_context() -> std::sync::MutexGuard<'static, RecordContext> {
+    RECORD_CONTEXT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Records a position change, skipping duplicates so playback does not spam
+/// the cursor with identical moves.
+fn record_move(context: &mut RecordContext, x: i32, y: i32, at_ms: u64) {
+    if context.last_pos == Some((x, y)) {
+        return;
+    }
+    context.last_pos = Some((x, y));
+    context.events.push(MacroEvent::Move { at_ms, x, y });
+}
+
+unsafe extern "system" fn mouse_ll_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    if code == HC_ACTION && l_param != 0 {
+        let data = unsafe { *(l_param as *const MsLLHookStruct) };
+        let injected = data.flags & LLMHF_INJECTED != 0;
+        let message = (w_param & 0xFFFF) as UINT;
+        let is_input_message = matches!(
+            message,
+            WM_MOUSEMOVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_RBUTTONDOWN
+                | WM_RBUTTONUP
+                | WM_MBUTTONDOWN
+                | WM_MBUTTONUP
+                | WM_MOUSEWHEEL
+        );
+        if !injected && is_input_message {
+            let mut context = lock_record_context();
+            // Short-circuit before touching the window tree when idle: the
+            // mouse hook fires for every movement on the whole system.
+            if context.active {
+                let point = data.pt;
+                let hovered = unsafe { WindowFromPoint(point) };
+                let over_own_window = !hovered.is_null()
+                    && unsafe { GetAncestor(hovered, GA_ROOT) } as isize == context.window;
+                if !over_own_window {
+                    let at_ms = now_millis().saturating_sub(context.start_ms);
+                    let (x, y) = (data.pt.x, data.pt.y);
+                    match message {
+                        WM_MOUSEMOVE => record_move(&mut context, x, y, at_ms),
+                        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                            record_move(&mut context, x, y, at_ms);
+                            let button = match message {
+                                WM_LBUTTONDOWN => MouseButton::Left,
+                                WM_RBUTTONDOWN => MouseButton::Right,
+                                _ => MouseButton::Middle,
+                            };
+                            context.events.push(MacroEvent::MouseDown { at_ms, button });
+                        }
+                        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+                            record_move(&mut context, x, y, at_ms);
+                            let button = match message {
+                                WM_LBUTTONUP => MouseButton::Left,
+                                WM_RBUTTONUP => MouseButton::Right,
+                                _ => MouseButton::Middle,
+                            };
+                            context.events.push(MacroEvent::MouseUp { at_ms, button });
+                        }
+                        WM_MOUSEWHEEL => {
+                            record_move(&mut context, x, y, at_ms);
+                            // The wheel delta travels in the high word of
+                            // mouseData as a signed 16-bit value.
+                            let delta = ((data.mouse_data >> 16) as i16) as i32;
+                            context.events.push(MacroEvent::Wheel { at_ms, delta });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) }
+}
+
+unsafe extern "system" fn keyboard_ll_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+    if code == HC_ACTION && l_param != 0 {
+        let data = unsafe { *(l_param as *const KbdLLHookStruct) };
+        let injected = data.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
+        let message = (w_param & 0xFFFF) as UINT;
+        let is_key_message = matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP);
+        if !injected && is_key_message {
+            let mut context = lock_record_context();
+            // Only record while another window has focus: keystrokes typed
+            // into AutoClicker's own controls are not part of the macro.
+            if context.active && unsafe { GetForegroundWindow() } as isize != context.window {
+                let at_ms = now_millis().saturating_sub(context.start_ms);
+                let vk = data.vk_code as u16;
+                let scan = data.scan_code as u16;
+                let extended = data.flags & LLKHF_EXTENDED != 0;
+                match message {
+                    WM_KEYDOWN | WM_SYSKEYDOWN => context.events.push(MacroEvent::KeyDown {
+                        at_ms,
+                        vk,
+                        scan,
+                        extended,
+                    }),
+                    WM_KEYUP | WM_SYSKEYUP => context.events.push(MacroEvent::KeyUp {
+                        at_ms,
+                        vk,
+                        scan,
+                        extended,
+                    }),
+                    _ => {}
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, w_param, l_param) }
+}
+
+fn write_macro_file(path: &Path, sequence: &MacroSequence) -> std::io::Result<()> {
+    std::fs::write(path, sequence.to_text())
+}
+
+fn read_macro_file(path: &Path) -> Result<MacroSequence, crate::sequence::MacroFileError> {
+    let text = std::fs::read_to_string(path).map_err(crate::sequence::MacroFileError::Io)?;
+    MacroSequence::from_text(&text)
+}
+
+/// Reads a NUL-terminated wide string produced by the file dialogs.
+fn wide_buffer(buffer: &[u16]) -> Vec<u16> {
+    let end = buffer
+        .iter()
+        .position(|&character| character == 0)
+        .unwrap_or(buffer.len());
+    buffer[..end].to_vec()
+}
+
+/// Ensures only one AutoClicker instance runs at a time: a second launch
+/// explains itself instead of competing for the global F6/F7 hotkeys.
+fn acquire_single_instance() -> bool {
+    const MUTEX_NAME: &str = "Local\\AutoClicker.SingleInstance";
+    let name = wide(MUTEX_NAME);
+    let mutex = unsafe { CreateMutexW(null(), 1, name.as_ptr()) };
+    if mutex.is_null() {
+        // Without a mutex we cannot enforce single-instance; do not block
+        // startup over it.
+        return true;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        show_message(
+            null_mut(),
+            "AutoClicker уже запущен. Найдите его окно на панели задач.",
+            MB_OK | MB_ICONWARNING,
+        );
+        return false;
+    }
+    true
+}
+
+/// With `panic = "abort"` an unhandled panic would kill the process without
+/// a trace; this hook shows a message box with the panic location instead.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let mut message = String::from("AutoClicker аварийно завершился.");
+        if let Some(location) = info.location() {
+            message.push_str(&format!(
+                "\n{}:{}:{}",
+                location.file(),
+                location.line(),
+                location.column()
+            ));
+        }
+        if let Some(text) = info.payload_as_str() {
+            message.push_str("\n");
+            message.push_str(text);
+        }
+        show_message(null_mut(), &message, MB_OK | MB_ICONERROR);
+    }));
 }
 
 fn system_dpi() -> u32 {

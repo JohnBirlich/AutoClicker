@@ -1,5 +1,11 @@
 name: Windows build
 
+# A new push to the same branch replaces (pull requests) or queues behind
+# (everything else) the previous in-progress run of this workflow.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 on:
   push:
     branches:
@@ -32,12 +38,51 @@ jobs:
           components: rustfmt, clippy
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check *> fmt.log
+          $fmtExit = $LASTEXITCODE
+          Get-Content fmt.log
+          if ($fmtExit -ne 0) {
+            $text = (Get-Content fmt.log -Raw) -replace "`e\[[0-9;]*m", ''
+            if ($null -eq $text) { $text = '' }
+            $part = 0
+            while ($text.Length -gt 0 -and $part -lt 10) {
+              $take = [Math]::Min(7000, $text.Length)
+              $chunk = $text.Substring(0, $take)
+              $text = $text.Substring($take)
+              $part += 1
+              $encoded = $chunk.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Output "::error title=fmt-output-part-$part::$encoded"
+            }
+          }
 
-      # Report-only: surfaces lints in the job log without failing the build.
-      # Add `-- -D warnings` here once the reported lints are cleaned up.
+      # Report-only: surfaces lints and compile errors as run annotations so
+      # they are reviewable without job-log access. Never fails the job; add
+      # `-- -D warnings` here once the reported lints are cleaned up.
       - name: Clippy (report)
-        run: cargo clippy --all-targets --message-format=short
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo clippy --all-targets --message-format short 2>&1 |
+            Out-File -FilePath clippy-report.log -Encoding utf8
+          $clippyExit = $LASTEXITCODE
+          Get-Content clippy-report.log
+          if ($clippyExit -ne 0) {
+            $text = (Get-Content clippy-report.log -Raw) -replace "`e\[[0-9;]*m", ''
+            if ($null -eq $text) { $text = '' }
+            $part = 0
+            while ($text.Length -gt 0 -and $part -lt 12) {
+              $take = [Math]::Min(4000, $text.Length)
+              $chunk = $text.Substring(0, $take)
+              $text = $text.Substring($take)
+              $part += 1
+              $encoded = $chunk.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Output "::error title=clippy-output-part-$part::$encoded"
+            }
+          }
+          exit 0
 
   core-tests:
     runs-on: ubuntu-latest

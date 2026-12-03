@@ -1,9 +1,9 @@
 //! Platform-neutral input event construction and timing helpers.
 //!
 //! Everything in this module is plain data or std-only logic so the click
-//! batches and the fixed-rate scheduler can be unit-tested on any host
-//! (`cargo test` off Windows compiles this module too). The Win32 FFI
-//! declarations and the GUI code stay in `windows_app`.
+//! batches, the macro event builders and the fixed-rate scheduler can be
+//! unit-tested on any host (`cargo test` off Windows compiles this module
+//! too). The Win32 FFI declarations and the GUI code stay in `windows_app`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 
 pub const BASE_DPI: u32 = 96;
 pub const MAX_BATCH_CLICKS: usize = 64;
+
+// Mouse event flags shared with `windows_app` (macro playback).
+pub const MOUSEEVENTF_MOVE: u32 = 0x0001;
+pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 
 /// Busy-wait for at most this long before the scheduled deadline instead of
 /// sleeping: wake-up granularity makes the final approach to a deadline much
@@ -20,15 +25,22 @@ const SPIN_WINDOW: Duration = Duration::from_millis(1);
 const MAX_SLEEP_SLICE: Duration = Duration::from_millis(5);
 
 const INPUT_MOUSE: u32 = 0;
+const INPUT_KEYBOARD: u32 = 1;
 const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
 const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
 const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
 const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+const KEYEVENTF_KEYUP: u32 = 0x0002;
+const KEYEVENTF_SCAN: u32 = 0x0008;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MouseButton {
     Left,
     Right,
+    Middle,
 }
 
 /// Mirrors the Win32 `MOUSEINPUT` structure.
@@ -43,10 +55,22 @@ pub struct MouseInput {
     extra_info: usize,
 }
 
+/// Mirrors the Win32 `KEYBDINPUT` structure.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KeybdInput {
+    vk: u16,
+    scan: u16,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union InputData {
     mouse: MouseInput,
+    keyboard: KeybdInput,
     padding: [usize; 4],
 }
 
@@ -104,25 +128,90 @@ pub fn button_flags(button: MouseButton) -> (u32, u32) {
     match button {
         MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     }
 }
 
 /// A zero-delta mouse event: clicks land wherever the cursor already is and
 /// never move it.
 pub fn mouse_input(flags: u32) -> Input {
+    mouse_event(flags, 0, 0, 0)
+}
+
+/// A mouse event with explicit deltas — used for absolute moves and wheel
+/// events during macro playback.
+pub fn mouse_event(flags: u32, dx: i32, dy: i32, mouse_data: u32) -> Input {
     Input {
         input_type: INPUT_MOUSE,
         data: InputData {
             mouse: MouseInput {
-                dx: 0,
-                dy: 0,
-                mouse_data: 0,
+                dx,
+                dy,
+                mouse_data,
                 flags,
                 time: 0,
                 extra_info: 0,
             },
         },
     }
+}
+
+/// A keyboard event for `SendInput`. The recorded hardware scan code is
+/// forwarded when present so games that read scancodes see the same input.
+pub fn key_input(vk: u16, scan: u16, extended: bool, up: bool) -> Input {
+    let mut flags = 0;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    if scan != 0 {
+        flags |= KEYEVENTF_SCAN;
+    }
+    Input {
+        input_type: INPUT_KEYBOARD,
+        data: InputData {
+            keyboard: KeybdInput {
+                vk,
+                scan,
+                flags,
+                time: 0,
+                extra_info: 0,
+            },
+        },
+    }
+}
+
+/// Maps a physical screen coordinate into the 0..=65535 normalized space
+/// `SendInput` expects for `MOUSEEVENTF_ABSOLUTE`, relative to the virtual
+/// (multi-monitor) screen bounds.
+pub fn absolute_mouse_coords(
+    x: i32,
+    y: i32,
+    virtual_x: i32,
+    virtual_y: i32,
+    virtual_width: i32,
+    virtual_height: i32,
+) -> (i32, i32) {
+    (
+        normalize_axis(
+            i64::from(x) - i64::from(virtual_x),
+            i64::from(virtual_width),
+        ),
+        normalize_axis(
+            i64::from(y) - i64::from(virtual_y),
+            i64::from(virtual_height),
+        ),
+    )
+}
+
+fn normalize_axis(offset: i64, extent: i64) -> i32 {
+    if extent <= 1 {
+        return 0;
+    }
+    let scaled = offset.saturating_mul(65535) / (extent - 1);
+    scaled.clamp(0, 65535) as i32
 }
 
 /// Scales a 96-DPI layout value to `dpi`, rounding to the nearest pixel.
@@ -205,6 +294,54 @@ mod tests {
             button_flags(MouseButton::Right),
             (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
         );
+        assert_eq!(
+            button_flags(MouseButton::Middle),
+            (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP)
+        );
+    }
+
+    #[test]
+    fn keyboard_input_carries_vk_scan_and_flags() {
+        let down = key_input(0x41, 30, false, false);
+        assert_eq!(down.input_type, INPUT_KEYBOARD);
+        let key = unsafe { down.data.keyboard };
+        assert_eq!(key.vk, 0x41);
+        assert_eq!(key.scan, 30);
+        assert_eq!(key.flags, KEYEVENTF_SCAN);
+        assert_eq!(key.time, 0);
+
+        let up = key_input(0x28, 0, true, true);
+        let key = unsafe { up.data.keyboard };
+        assert_eq!(key.flags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+        assert_eq!(key.scan, 0);
+    }
+
+    #[test]
+    fn absolute_coords_map_the_virtual_screen_to_0_65535() {
+        // Single 1920x1080 monitor at the origin.
+        assert_eq!(absolute_mouse_coords(0, 0, 0, 0, 1920, 1080), (0, 0));
+        assert_eq!(
+            absolute_mouse_coords(1919, 1079, 0, 0, 1920, 1080),
+            (65535, 65535)
+        );
+        let (cx, cy) = absolute_mouse_coords(959, 539, 0, 0, 1920, 1080);
+        assert!((32_000..33_500).contains(&cx), "got {cx}");
+        assert!((32_000..33_500).contains(&cy), "got {cy}");
+
+        // A second monitor to the left: negative virtual-screen origin.
+        assert_eq!(
+            absolute_mouse_coords(-100, 500, -200, 0, 3840, 1080),
+            (1707, 30368)
+        );
+
+        // Out-of-range coordinates clamp instead of wrapping.
+        assert_eq!(
+            absolute_mouse_coords(5000, -500, 0, 0, 1920, 1080),
+            (65535, 0)
+        );
+
+        // Degenerate extents must not divide by zero.
+        assert_eq!(absolute_mouse_coords(10, 10, 0, 0, 0, 0), (0, 0));
     }
 
     #[test]
