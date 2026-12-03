@@ -3,6 +3,9 @@
 #[cfg(any(target_os = "windows", test))]
 mod clicker;
 
+#[cfg(any(target_os = "windows", test))]
+mod input;
+
 #[cfg(target_os = "windows")]
 mod windows_app;
 

@@ -1,6 +1,10 @@
 #![allow(non_camel_case_types)]
 
 use crate::clicker::{parse_cps, SpeedMode};
+use crate::input::{BASE_DPI, Input, MouseButton};
+use crate::input::{
+    button_flags, click_events, maximum_click_batch, mouse_input, scale_value, wait_until,
+};
 use std::ffi::{c_void, OsString};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
@@ -92,31 +96,6 @@ struct PaintStruct {
     restore: BOOL,
     inc_update: BOOL,
     reserved: [u8; 32],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct MouseInput {
-    dx: i32,
-    dy: i32,
-    mouse_data: u32,
-    flags: u32,
-    time: u32,
-    extra_info: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-union InputData {
-    mouse: MouseInput,
-    padding: [usize; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Input {
-    input_type: u32,
-    data: InputData,
 }
 
 #[link(name = "user32")]
@@ -260,7 +239,6 @@ extern "system" {
 }
 
 const LOGPIXELSX: i32 = 88;
-const BASE_DPI: u32 = 96;
 const CS_VREDRAW: u32 = 0x0001;
 const CS_HREDRAW: u32 = 0x0002;
 const WS_CAPTION: u32 = 0x00C0_0000;
@@ -321,12 +299,6 @@ const CLIP_DEFAULT_PRECIS: u32 = 0;
 const CLEARTYPE_QUALITY: u32 = 5;
 const DEFAULT_PITCH: u32 = 0;
 const FF_DONTCARE: u32 = 0;
-const INPUT_MOUSE: u32 = 0;
-const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
-const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
-const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
-const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
-
 const fn rgb(red: u32, green: u32, blue: u32) -> u32 {
     red | (green << 8) | (blue << 16)
 }
@@ -360,18 +332,9 @@ const ID_COUNTER: u16 = 1108;
 const ID_CPS_EDIT: u16 = 1110;
 const ID_TARGET: u16 = 1111;
 const ID_HINT: u16 = 1112;
-const MAX_BATCH_CLICKS: usize = 64;
 const THREAD_PRIORITY_NORMAL: i32 = 0;
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 const CPS_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
-const SPIN_WINDOW: Duration = Duration::from_micros(300);
-const MAX_SLEEP_SLICE: Duration = Duration::from_millis(5);
-
-#[derive(Clone, Copy)]
-enum MouseButton {
-    Left,
-    Right,
-}
 
 struct AppState {
     window: HWND,
@@ -1511,66 +1474,6 @@ fn run_at_fixed_rate(
     }
 }
 
-fn wait_until(deadline: Instant, running: &AtomicBool) -> bool {
-    loop {
-        if !running.load(Ordering::Acquire) {
-            return false;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return true;
-        }
-
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining > SPIN_WINDOW {
-            let sleep_for = remaining
-                .saturating_sub(SPIN_WINDOW)
-                .min(MAX_SLEEP_SLICE);
-            thread::sleep(sleep_for);
-        } else {
-            std::hint::spin_loop();
-        }
-    }
-}
-
-fn click_events(button: MouseButton) -> [Input; 2] {
-    let (down, up) = button_flags(button);
-    [mouse_input(down), mouse_input(up)]
-}
-
-fn maximum_click_batch(button: MouseButton) -> [Input; MAX_BATCH_CLICKS * 2] {
-    let [down, up] = click_events(button);
-    let mut events = [down; MAX_BATCH_CLICKS * 2];
-    for click in 0..MAX_BATCH_CLICKS {
-        events[click * 2] = down;
-        events[click * 2 + 1] = up;
-    }
-    events
-}
-
-fn button_flags(button: MouseButton) -> (u32, u32) {
-    match button {
-        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-    }
-}
-
-fn mouse_input(flags: u32) -> Input {
-    Input {
-        input_type: INPUT_MOUSE,
-        data: InputData {
-            mouse: MouseInput {
-                dx: 0,
-                dy: 0,
-                mouse_data: 0,
-                flags,
-                time: 0,
-                extra_info: 0,
-            },
-        },
-    }
-}
-
 fn release_if_needed(button: MouseButton, sent_events: u32) {
     if sent_events % 2 == 1 {
         let (_, up_flag) = button_flags(button);
@@ -1591,12 +1494,6 @@ fn system_dpi() -> u32 {
         ReleaseDC(null_mut(), dc);
     }
     if dpi > 0 { dpi as u32 } else { BASE_DPI }
-}
-
-fn scale_value(value: i32, dpi: u32) -> i32 {
-    let scaled = i64::from(value) * i64::from(dpi);
-    let rounding = if scaled >= 0 { 48 } else { -48 };
-    ((scaled + rounding) / i64::from(BASE_DPI)) as i32
 }
 
 fn create_ui_font(height: i32, weight: i32, dpi: u32) -> HFONT {
